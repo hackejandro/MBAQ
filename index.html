@@ -1,0 +1,5584 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EU Acronym Quiz (EUAQU)</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js">
+// ═══════════════════════════════════════════════════════════════
+//  MULTIPLAYER  (PeerJS peer-to-peer)
+// ═══════════════════════════════════════════════════════════════
+const MP_PREFIX = 'euquiz-';
+
+let mp = {
+  active: false,
+  isHost: false,
+  peer: null,
+  conn: null,
+  roomCode: '',
+  opponentName: '',
+  opponentScore: 0,
+  opponentCorrect: 0,
+  opponentAnswers: [],   // {isCorrect} per question
+  opponentFinished: false,
+  myFinished: false
+};
+
+function mpReset() {
+  try { if (mp.conn) mp.conn.close(); } catch(e){}
+  try { if (mp.peer) mp.peer.destroy(); } catch(e){}
+  Object.assign(mp, {
+    active: false, isHost: false, peer: null, conn: null, roomCode: '',
+    opponentName: '', opponentScore: 0, opponentCorrect: 0,
+    opponentAnswers: [], opponentFinished: false, myFinished: false
+  });
+}
+
+function genRoomCode() {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+// ── Lobby state helpers ──────────────────────────────────────────
+function setLobbyState(which) {
+  ['lobby-initial','lobby-host-waiting','lobby-host-ready','lobby-guest-waiting'].forEach(id => {
+    document.getElementById(id).style.display = (id === which) ? '' : 'none';
+  });
+}
+
+function setLobbyStatus(msg, cls) {
+  const el = document.getElementById('lobby-status-initial');
+  if (!el) return;
+  el.textContent = msg;
+  el.className = 'lobby-status' + (cls ? ' ' + cls : '');
+}
+
+// ── Create room (host) ───────────────────────────────────────────
+function mpCreateRoom() {
+  const nameVal = document.getElementById('lobby-name-input').value.trim();
+  if (!nameVal) { document.getElementById('lobby-name-error').style.display='block'; return; }
+  document.getElementById('lobby-name-error').style.display='none';
+  playerName = nameVal;
+  hardMode = document.getElementById('lobby-hard-mode').checked;
+
+  const code = genRoomCode();
+  mp.roomCode = code;
+  mp.isHost = true;
+
+  setLobbyStatus('Creating room…');
+
+  mp.peer = new Peer(MP_PREFIX + code, {
+    host: '0.peerjs.com', port: 443, path: '/', secure: true,
+    debug: 0
+  });
+
+  mp.peer.on('open', () => {
+    setLobbyState('lobby-host-waiting');
+    document.getElementById('room-code-display').textContent = code;
+  });
+
+  mp.peer.on('connection', conn => {
+    if (mp.conn) { conn.close(); return; } // already have one
+    mp.conn = conn;
+    mpSetupConn(conn);
+  });
+
+  mp.peer.on('error', err => {
+    if (err.type === 'unavailable-id') {
+      mpReset();
+      setTimeout(mpCreateRoom, 200);
+    } else {
+      setLobbyState('lobby-initial');
+      setLobbyStatus('⚠️ ' + err.message, 'err');
+    }
+  });
+}
+
+// ── Join room (guest) ────────────────────────────────────────────
+function mpJoinRoom(code) {
+  const nameVal = document.getElementById('lobby-name-input').value.trim();
+  if (!nameVal) { document.getElementById('lobby-name-error').style.display='block'; return; }
+  document.getElementById('lobby-name-error').style.display='none';
+  playerName = nameVal;
+
+  code = code.replace(/\D/g,'').slice(0,4);
+  if (code.length < 4) { setLobbyStatus('Enter the 4-digit room code.', 'err'); return; }
+
+  mp.roomCode = code;
+  mp.isHost = false;
+
+  setLobbyStatus('Connecting…');
+
+  mp.peer = new Peer({ host: '0.peerjs.com', port: 443, path: '/', secure: true, debug: 0 });
+
+  mp.peer.on('open', () => {
+    const conn = mp.peer.connect(MP_PREFIX + code, { reliable: true, serialization: 'json' });
+    mp.conn = conn;
+    mpSetupConn(conn);
+  });
+
+  mp.peer.on('error', err => {
+    const msg = err.type === 'peer-unavailable' ? 'Room not found. Double-check the code.' : err.message;
+    setLobbyStatus('⚠️ ' + msg, 'err');
+    setLobbyState('lobby-initial');
+    mpReset();
+  });
+}
+
+// ── Connection setup ─────────────────────────────────────────────
+function mpSetupConn(conn) {
+  conn.on('open', () => {
+    // Both sides announce name immediately
+    mpSend({ type: 'hello', name: playerName });
+  });
+
+  conn.on('data', mpHandleMessage);
+
+  conn.on('close', () => {
+    if (mp.active) {
+      showFeedback('wrong', '⚠️ Opponent disconnected');
+    }
+  });
+
+  conn.on('error', err => {
+    setLobbyStatus('⚠️ Connection error: ' + err.message, 'err');
+  });
+}
+
+function mpSend(data) {
+  if (mp.conn && mp.conn.open) mp.conn.send(data);
+}
+
+// ── Message handler ──────────────────────────────────────────────
+function mpHandleMessage(data) {
+  switch (data.type) {
+
+    case 'hello':
+      mp.opponentName = data.name;
+      if (mp.isHost) {
+        // Show opponent-connected state
+        document.getElementById('opp-joined-name').textContent = data.name;
+        setLobbyState('lobby-host-ready');
+      } else {
+        // Show "waiting for host to start"
+        document.getElementById('lobby-host-name-display').textContent = data.name;
+        setLobbyState('lobby-guest-waiting');
+      }
+      break;
+
+    case 'questions':
+      // Guest receives question set and mode from host
+      questions = data.questions;
+      hardMode   = data.hardMode;
+      break;
+
+    case 'start':
+      // Host fires the gun — guest starts quiz
+      mp.active = true;
+      mpBeginQuiz();
+      break;
+
+    case 'score_update':
+      mp.opponentScore   = data.score;
+      mp.opponentCorrect = data.correct;
+      mp.opponentAnswers.push({ isCorrect: data.lastCorrect });
+      mpUpdateTicker(data.lastCorrect);
+      break;
+
+    case 'finished':
+      mp.opponentScore    = data.score;
+      mp.opponentCorrect  = data.correct;
+      mp.opponentFinished = true;
+      mpCheckDuelDone();
+      break;
+  }
+}
+
+// ── Host starts the duel ─────────────────────────────────────────
+function mpHostStart() {
+  // Generate questions and send to guest
+  const pool = hardMode ? EU_DATA : EU_DATA.filter(e => e.key_words);
+  questions  = shuffle(pool).slice(0, NUM_QUESTIONS);
+  mpSend({ type: 'questions', questions, hardMode });
+  mpSend({ type: 'start' });
+
+  mp.active = true;
+  mpBeginQuiz();
+}
+
+// ── Both players start quiz ──────────────────────────────────────
+function mpBeginQuiz() {
+  currentQ     = 0;
+  totalScore   = 0;
+  baseScore    = 0;
+  bonusScore   = 0;
+  correctCount = 0;
+  userAnswers  = [];
+  mp.opponentScore   = 0;
+  mp.opponentCorrect = 0;
+  mp.opponentAnswers = [];
+  mp.opponentFinished = false;
+  mp.myFinished       = false;
+
+  // Show opponent ticker
+  const ticker = document.getElementById('opponent-ticker');
+  ticker.classList.add('show');
+  document.getElementById('opp-ticker-name').textContent  = mp.opponentName;
+  document.getElementById('opp-ticker-last').textContent  = '';
+  document.getElementById('opp-ticker-last').className    = 'opp-answered';
+  mpUpdateTicker(null);
+
+  showScreen('quiz-screen');
+  renderQuestion();
+}
+
+// ── Update opponent ticker ───────────────────────────────────────
+function mpUpdateTicker(lastCorrect) {
+  document.getElementById('opp-ticker-score').textContent   = mp.opponentScore + ' pts';
+  document.getElementById('opp-ticker-correct').textContent = mp.opponentCorrect + '/' + NUM_QUESTIONS;
+  if (lastCorrect !== null && lastCorrect !== undefined) {
+    const badge = document.getElementById('opp-ticker-last');
+    badge.textContent = lastCorrect ? '✓' : '✗';
+    badge.className   = 'opp-answered ' + (lastCorrect ? 'correct' : 'wrong');
+  }
+}
+
+// ── Send score update after each answer ──────────────────────────
+function mpSendScoreUpdate(isCorrect) {
+  if (!mp.active) return;
+  mpSend({ type: 'score_update', score: totalScore, correct: correctCount, lastCorrect: isCorrect });
+}
+
+// ── Called from showResults() ────────────────────────────────────
+function mpOnFinished() {
+  if (!mp.active) return;
+  mpSend({ type: 'finished', score: totalScore, correct: correctCount });
+  mp.myFinished = true;
+
+  // Show duel box on results screen
+  document.getElementById('duel-box').classList.add('show');
+  document.getElementById('duel-my-label').textContent  = playerName;
+  document.getElementById('duel-opp-label').textContent = mp.opponentName;
+  document.getElementById('duel-my-score').textContent  = totalScore;
+
+  if (mp.opponentFinished) {
+    mpRenderDuelResult();
+  } else {
+    // Show opponent score as "—" and spinner
+    document.getElementById('duel-opp-score').textContent  = '…';
+    document.getElementById('duel-waiting-msg').style.display = 'block';
+    // Set my column styling
+    document.getElementById('duel-my-col').className = 'duel-player-col draw';
+  }
+}
+
+function mpCheckDuelDone() {
+  if (mp.myFinished && mp.opponentFinished) {
+    mpRenderDuelResult();
+  }
+}
+
+function mpRenderDuelResult() {
+  document.getElementById('duel-waiting-msg').style.display = 'none';
+  document.getElementById('duel-opp-score').textContent = mp.opponentScore;
+
+  const myPts  = totalScore;
+  const oppPts = mp.opponentScore;
+
+  let myClass, oppClass, verdict;
+  if (myPts > oppPts) {
+    myClass  = 'winner'; oppClass = 'loser';
+    verdict  = '🏆 You win! ' + mp.opponentName + ' is crushed.';
+  } else if (myPts < oppPts) {
+    myClass  = 'loser';  oppClass = 'winner';
+    verdict  = '😤 ' + mp.opponentName + ' wins. Rematch?';
+  } else {
+    myClass  = 'draw';   oppClass = 'draw';
+    verdict  = "🤝 It's a tie. Equal Brussels Bubble energy.";
+  }
+  document.getElementById('duel-my-col').className  = 'duel-player-col ' + myClass;
+  document.getElementById('duel-opp-col').className = 'duel-player-col ' + oppClass;
+  document.getElementById('duel-verdict-text').textContent = verdict;
+}
+
+// ─────────────────────────────────────────────────────────────────
+//  LOBBY EVENTS
+// ─────────────────────────────────────────────────────────────────
+document.getElementById('challenge-btn').addEventListener('click', () => {
+  // Pre-fill lobby name from welcome name if set
+  const solo = document.getElementById('player-name').value.trim();
+  if (solo) document.getElementById('lobby-name-input').value = solo;
+  showScreen('lobby-screen');
+});
+
+document.getElementById('lobby-create-btn').addEventListener('click', mpCreateRoom);
+
+document.getElementById('lobby-join-btn').addEventListener('click', () => {
+  const code = document.getElementById('lobby-code-input').value.trim();
+  mpJoinRoom(code);
+});
+
+document.getElementById('lobby-code-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter') document.getElementById('lobby-join-btn').click();
+});
+
+document.getElementById('lobby-start-btn').addEventListener('click', mpHostStart);
+
+document.getElementById('lobby-back-btn').addEventListener('click', () => {
+  mpReset();
+  setLobbyState('lobby-initial');
+  document.getElementById('opponent-ticker').classList.remove('show');
+  showScreen('welcome-screen');
+});
+
+document.getElementById('room-code-display').addEventListener('click', () => {
+  const code = document.getElementById('room-code-display').textContent;
+  navigator.clipboard.writeText(code).then(() => {
+    const el = document.getElementById('copy-confirmation');
+    el.textContent = '✓ Copied!';
+    setTimeout(() => { el.textContent = ''; }, 2000);
+  });
+});
+
+// Reset multiplayer state when restarting
+const _origRestartClick = document.getElementById('restart-quiz').onclick;
+document.getElementById('restart-quiz').addEventListener('click', () => {
+  if (mp.active) {
+    mpReset();
+    document.getElementById('duel-box').classList.remove('show');
+    document.getElementById('opponent-ticker').classList.remove('show');
+    document.getElementById('duel-waiting-msg').style.display = 'none';
+  }
+});
+
+</script>
+  <style>
+    :root {
+      --bg:       #1e2035;
+      --card-bg:  #252843;
+      --purple:   #7c5cf6;
+      --purple-dk:#5a40d4;
+      --purple-lt:#9d82f8;
+      --text:     #e8e8f0;
+      --muted:    #8a8aaa;
+      --success:  #2ecc71;
+      --danger:   #e74c3c;
+      --warning:  #f39c12;
+    }
+    * { box-sizing: border-box; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      min-height: 100vh;
+      margin: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1rem;
+    }
+
+    /* ── Screens ── */
+    .screen { display: none; width: 100%; max-width: 780px; }
+    .screen.active { display: block; }
+
+    /* ── Card ── */
+    .quiz-card {
+      background: var(--card-bg);
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 8px 40px rgba(0,0,0,0.5);
+    }
+    .quiz-header { background: var(--purple); padding: 1rem 1.5rem; text-align: center; }
+    .quiz-header h1 { font-size: 1.6rem; font-weight: 700; margin: 0; }
+    .quiz-body { padding: 1.75rem 2rem 1.5rem; }
+
+    /* ── Welcome ── */
+    .hero-emoji { font-size: 3rem; display: block; text-align: center; margin: 1rem 0 0.5rem; }
+    .tagline { font-size: 1.25rem; font-weight: 600; text-align: center; }
+    .sub-tagline { text-align: center; color: var(--muted); margin-bottom: 1.5rem; }
+
+    .how-to-play {
+      background: rgba(124,92,246,0.1);
+      border: 1px solid rgba(124,92,246,0.3);
+      border-radius: 12px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1.25rem;
+    }
+    .how-to-play h5 { color: var(--purple-lt); margin-bottom: 0.5rem; }
+    .how-to-play ol { padding-left: 1.2rem; margin: 0; color: var(--muted); }
+    .how-to-play li { margin-bottom: 0.25rem; }
+
+    /* ── Mode toggle ── */
+    .mode-toggle-wrap {
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 12px;
+      padding: 0.85rem 1.1rem;
+      margin-bottom: 1.25rem;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+    .mode-toggle-wrap:hover { background: rgba(255,255,255,0.07); }
+    .mode-toggle-row { display: flex; align-items: center; gap: 0.85rem; }
+    .mode-toggle-wrap input[type=checkbox] { display: none; }
+    .toggle-track {
+      width: 44px; height: 24px;
+      background: rgba(255,255,255,0.15);
+      border-radius: 99px;
+      position: relative;
+      flex-shrink: 0;
+      transition: background 0.25s;
+    }
+    .toggle-track::after {
+      content: '';
+      position: absolute;
+      top: 3px; left: 3px;
+      width: 18px; height: 18px;
+      background: #fff;
+      border-radius: 50%;
+      transition: transform 0.25s;
+    }
+    input:checked ~ .toggle-track { background: var(--purple); }
+    input:checked ~ .toggle-track::after { transform: translateX(20px); }
+    .toggle-text strong { display: block; font-size: 0.95rem; }
+    .toggle-text small { color: var(--muted); font-size: 0.8rem; }
+
+    /* ── Scoring pills ── */
+    .scoring-pill {
+      display: flex; gap: 0.6rem; justify-content: center;
+      flex-wrap: wrap; margin-bottom: 1.25rem;
+    }
+    .scoring-pill span {
+      background: rgba(124,92,246,0.15);
+      border: 1px solid rgba(124,92,246,0.3);
+      border-radius: 20px;
+      padding: 0.25rem 0.8rem;
+      font-size: 0.82rem;
+      color: var(--purple-lt);
+    }
+
+    /* ── Name input ── */
+    .name-section { margin-bottom: 1.25rem; }
+    .name-section label { font-weight: 600; margin-bottom: 0.4rem; display: block; }
+    .name-section input {
+      width: 100%;
+      background: var(--bg);
+      border: 2px solid rgba(124,92,246,0.4);
+      border-radius: 10px;
+      color: var(--text);
+      padding: 0.65rem 1rem;
+      font-size: 1rem;
+      outline: none;
+      transition: border-color 0.2s;
+    }
+    .name-section input:focus { border-color: var(--purple); }
+    .name-section input::placeholder { color: var(--muted); }
+
+    /* ── Buttons ── */
+    .btn-main {
+      display: block; width: 100%;
+      background: var(--purple); color: #fff;
+      border: none; border-radius: 10px;
+      padding: 0.85rem; font-size: 1.05rem; font-weight: 600;
+      cursor: pointer; transition: background 0.2s, transform 0.1s;
+    }
+    .btn-main:hover { background: var(--purple-dk); }
+    .btn-main:active { transform: scale(0.98); }
+    .btn-main:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+    .btn-secondary {
+      display: block; width: 100%;
+      background: transparent; color: var(--purple-lt);
+      border: 2px solid var(--purple); border-radius: 10px;
+      padding: 0.75rem; font-size: 1rem; font-weight: 600;
+      cursor: pointer; transition: all 0.2s; margin-top: 0.75rem;
+    }
+    .btn-secondary:hover { background: rgba(124,92,246,0.15); }
+
+    /* ── Progress & Timer ── */
+    .progress-row { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 1.25rem; }
+    .progress-wrap { flex: 1; }
+    .progress-track { background: rgba(255,255,255,0.08); border-radius: 99px; height: 10px; overflow: hidden; }
+    .progress-fill { height: 100%; background: var(--purple); border-radius: 99px; transition: width 0.4s ease; }
+    .progress-label { font-size: 0.8rem; color: var(--muted); margin-top: 0.2rem; }
+    .timer-wrap { position: relative; width: 52px; height: 52px; flex-shrink: 0; }
+    .timer-wrap svg { transform: rotate(-90deg); }
+    .timer-wrap circle { fill: none; stroke-width: 4; }
+    .timer-track { stroke: rgba(255,255,255,0.1); }
+    .timer-fill { stroke: var(--purple); stroke-linecap: round; transition: stroke-dashoffset 1s linear, stroke 0.5s; }
+    .timer-text { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); font-size: 0.95rem; font-weight: 700; }
+    .timer-fill.danger { stroke: var(--danger); }
+    .timer-text.danger { color: var(--danger); }
+
+    /* ── Question ── */
+    .question-label { color: var(--muted); font-size: 0.85rem; margin-bottom: 0.4rem; text-align: center; }
+    .question-main { font-size: 1.4rem; font-weight: 700; margin-bottom: 1.25rem; text-align: center; }
+    .question-main .acronym { color: var(--purple-lt); }
+
+    /* ── Hint ── */
+    .hint-box {
+      display: flex; align-items: flex-start; gap: 0.6rem;
+      background: rgba(243,156,18,0.08);
+      border: 1px solid rgba(243,156,18,0.3);
+      border-radius: 10px;
+      padding: 0.65rem 0.9rem;
+      margin-bottom: 0.85rem;
+      font-size: 0.88rem; color: #f0c060;
+      opacity: 0; transform: translateY(-6px);
+      transition: opacity 0.5s ease, transform 0.5s ease;
+      pointer-events: none;
+    }
+    .hint-box.visible { opacity: 1; transform: translateY(0); pointer-events: auto; }
+    .hint-icon { font-size: 1rem; flex-shrink: 0; margin-top: 1px; }
+    .hint-label { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: rgba(243,156,18,0.6); margin-bottom: 0.15rem; }
+
+    /* ── Feedback ── */
+    .feedback { text-align: center; font-size: 0.95rem; font-weight: 600; min-height: 1.4rem; margin-bottom: 0.5rem; }
+    .feedback.correct { color: var(--success); }
+    .feedback.wrong   { color: var(--danger); }
+
+    /* ── Live score ── */
+    .live-score-row { text-align: center; margin-top: 0.85rem; font-size: 0.8rem; color: var(--muted); }
+
+    /* ══════════════════════════════════
+       TILE GAME STYLES
+    ══════════════════════════════════ */
+
+    /* Slots */
+    .slots-wrap {
+      overflow-x: auto;
+      padding-bottom: 0.5rem;
+      margin-bottom: 1rem;
+    }
+    #slots-row {
+      display: flex;
+      gap: 0.5rem;
+      justify-content: center;
+      flex-wrap: wrap;
+      min-height: 80px;
+    }
+    .slot {
+      display: flex; flex-direction: column; align-items: center;
+      cursor: pointer;
+      min-width: 72px; max-width: 130px;
+      flex: 1 1 72px;
+    }
+    .slot-letter {
+      background: var(--purple);
+      color: #fff;
+      font-size: 0.75rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      width: 100%;
+      text-align: center;
+      padding: 0.15rem 0;
+      border-radius: 6px 6px 0 0;
+    }
+    .slot-drop {
+      border: 2px dashed rgba(124,92,246,0.4);
+      border-top: none;
+      border-radius: 0 0 8px 8px;
+      width: 100%;
+      min-height: 44px;
+      display: flex; align-items: center; justify-content: center;
+      padding: 0.35rem 0.4rem;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--muted);
+      text-align: center;
+      word-break: break-word;
+      transition: background 0.15s, border-color 0.15s;
+      background: rgba(255,255,255,0.03);
+      line-height: 1.2;
+    }
+    .slot.filled .slot-drop {
+      border-style: solid;
+      border-color: rgba(124,92,246,0.6);
+      background: rgba(124,92,246,0.12);
+      color: var(--text);
+    }
+    .slot.filled:hover .slot-drop {
+      border-color: var(--danger);
+      background: rgba(231,76,60,0.1);
+      color: var(--danger);
+    }
+    .slot.ready-to-fill .slot-drop {
+      border-color: var(--purple);
+      background: rgba(124,92,246,0.1);
+      animation: pulse-slot 1s ease-in-out infinite;
+    }
+    @keyframes pulse-slot {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(124,92,246,0.4); }
+      50% { box-shadow: 0 0 0 4px rgba(124,92,246,0.15); }
+    }
+    .slot.correct .slot-drop {
+      border-color: var(--success) !important;
+      background: rgba(46,204,113,0.12) !important;
+      color: var(--success) !important;
+    }
+    .slot.wrong .slot-drop {
+      border-color: var(--danger) !important;
+      background: rgba(231,76,60,0.12) !important;
+      color: var(--danger) !important;
+    }
+
+    /* Tiles pool */
+    #tiles-pool-wrap { margin-bottom: 0.85rem; }
+    #tiles-pool {
+      display: flex; flex-wrap: wrap; gap: 0.5rem;
+      justify-content: center;
+      min-height: 44px;
+    }
+    .word-tile {
+      background: rgba(255,255,255,0.07);
+      border: 1.5px solid rgba(255,255,255,0.15);
+      border-radius: 8px;
+      padding: 0.4rem 0.75rem;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+      user-select: none;
+      white-space: nowrap;
+      color: var(--text);
+    }
+    .word-tile:hover { background: rgba(124,92,246,0.18); border-color: var(--purple-lt); }
+    .word-tile.selected {
+      background: var(--purple);
+      border-color: var(--purple);
+      color: #fff;
+      transform: scale(1.05);
+      box-shadow: 0 2px 12px rgba(124,92,246,0.5);
+    }
+
+    /* ── Hard mode input ── */
+    .answer-input {
+      width: 100%;
+      background: var(--bg);
+      border: 2px solid rgba(124,92,246,0.4);
+      border-radius: 10px;
+      color: var(--text);
+      padding: 0.75rem 1rem;
+      font-size: 1rem;
+      outline: none;
+      transition: border-color 0.2s;
+      margin-bottom: 0.75rem;
+    }
+    .answer-input:focus { border-color: var(--purple); }
+    .answer-input::placeholder { color: var(--muted); }
+
+    /* ── Results ── */
+    .score-display { text-align: center; margin: 1rem 0 1.5rem; }
+    .score-big { font-size: 3.5rem; font-weight: 800; color: var(--purple-lt); line-height: 1; }
+    .score-max { font-size: 1rem; color: var(--muted); }
+    .score-breakdown { display: flex; justify-content: center; gap: 1.5rem; margin-top: 0.75rem; font-size: 0.85rem; color: var(--muted); }
+    .score-breakdown span strong { color: var(--text); }
+    .result-verdict { text-align: center; font-size: 1.15rem; font-weight: 600; margin-bottom: 1.5rem; }
+    .incorrect-section h6 { color: var(--muted); text-transform: uppercase; font-size: 0.75rem; letter-spacing: 0.08em; margin-bottom: 0.75rem; }
+    .answer-item { background: var(--bg); border-radius: 10px; padding: 0.75rem 1rem; margin-bottom: 0.5rem; }
+    .answer-item .acro { font-weight: 700; color: var(--purple-lt); margin-bottom: 0.25rem; }
+    .answer-item .user-ans { color: var(--danger); font-size: 0.9rem; }
+    .answer-item .correct-ans { color: var(--success); font-size: 0.9rem; }
+
+    /* ── Leaderboard ── */
+    .leaderboard-section { margin-top: 1.5rem; }
+    .leaderboard-section h6 { color: var(--muted); text-transform: uppercase; font-size: 0.75rem; letter-spacing: 0.08em; margin-bottom: 0.75rem; }
+    .lb-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    .lb-table th { color: var(--muted); font-weight: 600; text-align: left; padding: 0.3rem 0.5rem; border-bottom: 1px solid rgba(255,255,255,0.07); }
+    .lb-table td { padding: 0.45rem 0.5rem; border-bottom: 1px solid rgba(255,255,255,0.04); }
+    .lb-table tr:last-child td { border-bottom: none; }
+    .lb-table .rank { color: var(--muted); width: 30px; }
+    .lb-table .lb-name { font-weight: 600; }
+    .lb-table .lb-score { text-align: right; color: var(--purple-lt); font-weight: 700; }
+    .lb-table tr.me td { background: rgba(124,92,246,0.12); }
+    .lb-table tr.me .lb-name::after { content: ' ← you'; color: var(--purple); font-size: 0.75rem; font-weight: 400; }
+    .lb-loading { text-align: center; color: var(--muted); padding: 1rem; font-size: 0.9rem; }
+    .lb-note { font-size: 0.78rem; color: var(--muted); text-align: center; margin-top: 0.75rem; }
+    .lb-note a { color: var(--purple-lt); }
+
+    /* ── Results scroll ── */
+    .results-scroll { max-height: 55vh; overflow-y: auto; padding-right: 4px; }
+    .results-scroll::-webkit-scrollbar { width: 4px; }
+    .results-scroll::-webkit-scrollbar-track { background: transparent; }
+    .results-scroll::-webkit-scrollbar-thumb { background: rgba(124,92,246,0.4); border-radius: 99px; }
+
+    /* ── Footer ── */
+    .quiz-footer { text-align: center; padding: 1rem 1.5rem 1.25rem; font-size: 0.8rem; color: var(--muted); border-top: 1px solid rgba(255,255,255,0.06); }
+    .quiz-footer a { color: var(--purple-lt); text-decoration: none; }
+    .quiz-footer a:hover { text-decoration: underline; }
+
+    /* ══════════════════════════════════
+       MULTIPLAYER STYLES
+    ══════════════════════════════════ */
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes pulse-green {
+      0%,100% { box-shadow: 0 0 0 0 rgba(46,204,113,0.4); }
+      50% { box-shadow: 0 0 0 6px rgba(46,204,113,0); }
+    }
+
+    /* Opponent ticker in quiz */
+    .opp-ticker {
+      display: none;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(231,76,60,0.08);
+      border: 1px solid rgba(231,76,60,0.2);
+      border-radius: 8px;
+      padding: 0.4rem 0.85rem;
+      margin-bottom: 0.75rem;
+      font-size: 0.83rem;
+      gap: 0.5rem;
+    }
+    .opp-ticker.show { display: flex; }
+    .opp-ticker-right { display: flex; align-items: center; gap: 0.6rem; }
+    .opp-answered {
+      font-size: 0.75rem;
+      padding: 0.1rem 0.4rem;
+      border-radius: 99px;
+      background: rgba(255,255,255,0.07);
+      color: var(--muted);
+    }
+    .opp-answered.correct { background: rgba(46,204,113,0.15); color: var(--success); }
+    .opp-answered.wrong   { background: rgba(231,76,60,0.15);  color: var(--danger); }
+
+    /* Room code display */
+    .room-code-big {
+      font-size: 3.5rem;
+      font-weight: 900;
+      letter-spacing: 0.2em;
+      color: var(--purple-lt);
+      text-align: center;
+      padding: 0.5rem;
+      background: rgba(124,92,246,0.08);
+      border: 2px dashed rgba(124,92,246,0.4);
+      border-radius: 12px;
+      margin: 1rem 0;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+    .room-code-big:hover { background: rgba(124,92,246,0.14); }
+    .room-code-copied { font-size: 0.8rem; color: var(--success); text-align: center; height: 1.2rem; }
+
+    /* Duel result box in results screen */
+    .duel-box {
+      background: rgba(124,92,246,0.08);
+      border: 1px solid rgba(124,92,246,0.3);
+      border-radius: 12px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1.5rem;
+      display: none;
+    }
+    .duel-box.show { display: block; }
+    .duel-vs-row {
+      display: flex;
+      justify-content: space-around;
+      align-items: center;
+      gap: 0.75rem;
+      text-align: center;
+      margin: 0.75rem 0;
+    }
+    .duel-player-col .duel-name { font-size: 0.78rem; color: var(--muted); margin-bottom: 0.2rem; }
+    .duel-player-col .duel-pts  { font-size: 2.4rem; font-weight: 800; line-height: 1; }
+    .duel-player-col.winner .duel-pts { color: var(--success); }
+    .duel-player-col.loser  .duel-pts { color: var(--danger); }
+    .duel-player-col.draw   .duel-pts { color: var(--purple-lt); }
+    .duel-vs-sep { font-size: 1.1rem; color: var(--muted); }
+    .duel-verdict-text { text-align: center; font-weight: 700; font-size: 1.05rem; }
+    .duel-waiting { text-align: center; color: var(--muted); font-size: 0.85rem; margin-top: 0.5rem; }
+
+    /* Lobby join input */
+    .lobby-join-row { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
+    .lobby-join-row input {
+      flex: 1; background: var(--bg);
+      border: 2px solid rgba(124,92,246,0.4);
+      border-radius: 10px; color: var(--text);
+      padding: 0.65rem 1rem; font-size: 1.2rem;
+      font-weight: 700; letter-spacing: 0.15em;
+      text-transform: uppercase; outline: none;
+      transition: border-color 0.2s; text-align: center;
+    }
+    .lobby-join-row input:focus { border-color: var(--purple); }
+    .lobby-join-row input::placeholder { color: var(--muted); font-size: 1rem; font-weight: 400; letter-spacing: 0; }
+    .lobby-join-row .btn-join {
+      background: var(--purple); color: #fff;
+      border: none; border-radius: 10px;
+      padding: 0.65rem 1.25rem; font-size: 1rem; font-weight: 600;
+      cursor: pointer; white-space: nowrap;
+      transition: background 0.2s;
+    }
+    .lobby-join-row .btn-join:hover { background: var(--purple-dk); }
+
+    .lobby-status { color: var(--muted); font-size: 0.85rem; text-align: center; margin-top: 0.6rem; min-height: 1.3rem; }
+    .lobby-status.err { color: var(--danger); }
+    .lobby-status.ok  { color: var(--success); }
+    .lobby-spinner { width: 28px; height: 28px; border: 3px solid rgba(124,92,246,0.3); border-top-color: var(--purple); border-radius: 50%; animation: spin 0.8s linear infinite; margin: 1rem auto; }
+    .lobby-divider { text-align:center; color:var(--muted); margin:0.75rem 0; font-size:0.85rem; }
+
+    .connected-badge {
+      display: inline-flex; align-items: center; gap: 0.4rem;
+      background: rgba(46,204,113,0.1); border: 1px solid rgba(46,204,113,0.3);
+      border-radius: 20px; padding: 0.3rem 0.85rem;
+      font-size: 0.88rem; color: var(--success);
+      animation: pulse-green 2s ease-in-out infinite;
+    }
+  </style>
+</head>
+<body>
+
+<!-- ═══════════════════════════════
+     WELCOME SCREEN
+════════════════════════════════ -->
+<div id="welcome-screen" class="screen active">
+  <div class="quiz-card">
+    <div class="quiz-header"><h1>🇪🇺 EU Acronym Quiz (EUAQU)</h1></div>
+    <div class="quiz-body">
+      <span class="hero-emoji">✨</span>
+      <p class="tagline">How Brussels Bubble are you really?</p>
+      <p class="sub-tagline">Think you're clever enough to decipher the EU's alphabet soup? <strong>PROVE IT.</strong></p>
+
+      <div class="how-to-play" id="how-to-play-normal">
+        <h5>How to Play</h5>
+        <ol>
+          <li>You get 10 EU org acronyms.</li>
+          <li>Drag (or click) the right words into each letter slot — watch out for decoys.</li>
+          <li>Stuck? A cheeky hint appears after 10 seconds.</li>
+          <li>Answer fast for bonus points — up to +5 per question.</li>
+          <li>Your score goes on the leaderboard. Glory awaits.</li>
+        </ol>
+      </div>
+      <div class="how-to-play" id="how-to-play-hard" style="display:none">
+        <h5>Hard Mode — How to Play</h5>
+        <ol>
+          <li>You get 10 EU org acronyms.</li>
+          <li>Type the full name from memory. No tiles. No mercy.</li>
+          <li>Close enough counts — we use fuzzy matching.</li>
+          <li>A hint appears after 10 seconds if you're suffering.</li>
+          <li>Answer fast for bonus points — up to +5 per question.</li>
+        </ol>
+      </div>
+
+      <div class="scoring-pill">
+        <span>✅ 10 pts per correct answer</span>
+        <span>⚡ Up to +5 speed bonus</span>
+        <span>🏆 Max score: 150</span>
+      </div>
+
+      <label class="mode-toggle-wrap" for="hard-mode-toggle">
+        <div class="mode-toggle-row">
+          <input type="checkbox" id="hard-mode-toggle">
+          <div class="toggle-track"></div>
+          <div class="toggle-text">
+            <strong>Hard Mode 💀</strong>
+            <small>Type the full name from memory. No tiles, no safety net.</small>
+          </div>
+        </div>
+      </label>
+
+      <div class="name-section">
+        <label for="player-name">Your name (for the leaderboard)</label>
+        <input type="text" id="player-name" placeholder="e.g. Ursula von der Leyen" maxlength="40" autocomplete="off" />
+        <div id="name-error" style="color:var(--danger);font-size:0.85rem;margin-top:0.3rem;display:none;">Please enter your name to play.</div>
+      </div>
+
+      <button class="btn-main" id="start-quiz">▶ Play Solo</button>
+      <button class="btn-secondary" id="challenge-btn">⚔️ Challenge a Friend</button>
+    </div>
+    <div class="quiz-footer">
+      Created by <a href="https://euobserver.com" target="_blank">Alejandro Tauber, EUobserver</a> ·
+      Data: <a href="https://docs.google.com/spreadsheets/d/1B-DRjkW1ah4nGk9HKz_asJBDg3ngivzywHPOW8zHwz0/edit" target="_blank">Valentin Dupouey's NGO spreadsheet</a>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════
+     QUIZ SCREEN
+════════════════════════════════ -->
+<div id="quiz-screen" class="screen">
+  <div class="quiz-card">
+    <div class="quiz-header"><h1>🇪🇺 EU Acronym Quiz (EUAQU)</h1></div>
+    <div class="quiz-body">
+
+      <!-- Opponent ticker (multiplayer only) -->
+      <div class="opp-ticker" id="opponent-ticker">
+        <span>⚔️ <strong id="opp-ticker-name">Opponent</strong></span>
+        <div class="opp-ticker-right">
+          <span class="opp-answered" id="opp-ticker-last"></span>
+          <span id="opp-ticker-correct" style="color:var(--muted);font-size:0.78rem">0/10</span>
+          <strong id="opp-ticker-score" style="color:#e07070">0 pts</strong>
+        </div>
+      </div>
+
+      <!-- Progress + Timer -->
+      <div class="progress-row">
+        <div class="progress-wrap">
+          <div class="progress-track"><div class="progress-fill" id="progress-fill" style="width:10%"></div></div>
+          <div class="progress-label">Question <span id="current-q">1</span> of <span id="total-q">10</span></div>
+        </div>
+        <div class="timer-wrap">
+          <svg width="52" height="52" viewBox="0 0 52 52">
+            <circle class="timer-track" cx="26" cy="26" r="22"/>
+            <circle class="timer-fill" id="timer-circle" cx="26" cy="26" r="22"
+              stroke-dasharray="138.2" stroke-dashoffset="0"/>
+          </svg>
+          <div class="timer-text" id="timer-text">30</div>
+        </div>
+      </div>
+
+      <!-- Question -->
+      <p class="question-label">What does this stand for?</p>
+      <p class="question-main"><span class="acronym" id="acronym-display">EUAQU</span></p>
+
+      <!-- Shared hint -->
+      <div class="hint-box" id="hint-box">
+        <span class="hint-icon">💡</span>
+        <div>
+          <div class="hint-label">10-second hint</div>
+          <span id="hint-text"></span>
+        </div>
+      </div>
+
+      <!-- ═══ NORMAL MODE: tile game ═══ -->
+      <div id="tile-game">
+        <div class="slots-wrap">
+          <div id="slots-row"></div>
+        </div>
+        <div id="tiles-pool-wrap">
+          <div id="tiles-pool"></div>
+        </div>
+        <button class="btn-main" id="submit-tiles" disabled>✓ Check Answer</button>
+      </div>
+
+      <!-- ═══ HARD MODE: text input ═══ -->
+      <form id="answer-form" autocomplete="off" style="display:none">
+        <input type="text" class="answer-input" id="answer-input"
+               placeholder="Type the full name…" autocomplete="off" spellcheck="false"/>
+        <button type="submit" class="btn-main">Submit Answer</button>
+      </form>
+
+      <!-- Shared feedback + live score -->
+      <div class="feedback" id="feedback"></div>
+      <div class="live-score-row">
+        Score: <strong id="live-score">0</strong> pts
+        &nbsp;·&nbsp; <span id="q-tally">0/0 correct</span>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════
+     RESULTS SCREEN
+════════════════════════════════ -->
+<div id="results-screen" class="screen">
+  <div class="quiz-card">
+    <div class="quiz-header"><h1>🏆 Quiz Results (Q-ReS)</h1></div>
+    <div class="quiz-body">
+
+      <!-- Duel result (multiplayer only) -->
+      <div class="duel-box" id="duel-box">
+        <h5 style="color:var(--purple-lt);text-align:center;margin-bottom:0.25rem;font-size:1rem">⚔️ Duel Result</h5>
+        <div class="duel-vs-row">
+          <div class="duel-player-col" id="duel-my-col">
+            <div class="duel-name" id="duel-my-label">You</div>
+            <div class="duel-pts" id="duel-my-score">—</div>
+          </div>
+          <div class="duel-vs-sep">vs</div>
+          <div class="duel-player-col" id="duel-opp-col">
+            <div class="duel-name" id="duel-opp-label">Opponent</div>
+            <div class="duel-pts" id="duel-opp-score">—</div>
+          </div>
+        </div>
+        <div class="duel-verdict-text" id="duel-verdict-text"></div>
+        <div class="duel-waiting" id="duel-waiting-msg" style="display:none">⏳ Waiting for opponent to finish…</div>
+      </div>
+
+      <div class="score-display">
+        <div class="score-big" id="final-score">0</div>
+        <div class="score-max">out of 150</div>
+        <div class="score-breakdown">
+          <span>Correct: <strong id="res-correct">0</strong>/10</span>
+          <span>Base pts: <strong id="res-base">0</strong></span>
+          <span>Speed bonus: <strong id="res-bonus">+0</strong></span>
+        </div>
+      </div>
+
+      <div class="result-verdict" id="verdict"></div>
+
+      <div class="results-scroll">
+        <div id="incorrect-section" class="incorrect-section" style="display:none">
+          <h6>Missed answers</h6>
+          <div id="incorrect-list"></div>
+        </div>
+        <div class="leaderboard-section">
+          <h6>🏅 All-time Leaderboard</h6>
+          <div id="leaderboard-area">
+            <div class="lb-loading" id="lb-loading">Loading leaderboard…</div>
+            <table class="lb-table" id="lb-table" style="display:none">
+              <thead><tr><th class="rank">#</th><th>Player</th><th class="lb-score">Score</th></tr></thead>
+              <tbody id="lb-body"></tbody>
+            </table>
+            <div id="lb-error" style="display:none" class="lb-loading">⚠️ Leaderboard not configured yet — see setup instructions.</div>
+          </div>
+          <p class="lb-note" id="lb-note" style="display:none">
+            Score submitted! · <a href="https://github.com/hackejandro/euquiz2" target="_blank">Fork on GitHub</a>
+          </p>
+        </div>
+      </div>
+
+      <button class="btn-main" id="restart-quiz" style="margin-top:1.25rem">↩ Play Again</button>
+      <button class="btn-secondary" id="share-btn">📤 Share on LinkedIn</button>
+    </div>
+    <div class="quiz-footer">
+      Created by <a href="https://euobserver.com" target="_blank">Alejandro Tauber, EUobserver</a> ·
+      Data: <a href="https://docs.google.com/spreadsheets/d/1B-DRjkW1ah4nGk9HKz_asJBDg3ngivzywHPOW8zHwz0/edit" target="_blank">Valentin Dupouey's NGO spreadsheet</a>
+    </div>
+  </div>
+</div>
+
+
+<!-- ═══════════════════════════════
+     LOBBY SCREEN (multiplayer)
+════════════════════════════════ -->
+<div id="lobby-screen" class="screen">
+  <div class="quiz-card">
+    <div class="quiz-header"><h1>⚔️ 1v1 Duel</h1></div>
+    <div class="quiz-body">
+
+      <!-- ── INITIAL: create or join ── -->
+      <div id="lobby-initial">
+        <p class="tagline" style="margin-bottom:0.4rem">Challenge a Friend</p>
+        <p class="sub-tagline" style="margin-bottom:1.25rem">Same questions. Same timer. Who knows Brussels best?</p>
+
+        <div class="name-section">
+          <label for="lobby-name-input">Your name</label>
+          <input type="text" id="lobby-name-input" placeholder="e.g. Guy Verhofstadt" maxlength="40" autocomplete="off"/>
+          <div id="lobby-name-error" style="color:var(--danger);font-size:0.85rem;margin-top:0.3rem;display:none">Please enter your name.</div>
+        </div>
+
+        <label class="mode-toggle-wrap" for="lobby-hard-mode">
+          <div class="mode-toggle-row">
+            <input type="checkbox" id="lobby-hard-mode">
+            <div class="toggle-track"></div>
+            <div class="toggle-text">
+              <strong>Hard Mode 💀</strong>
+              <small>Host's setting applies to both players.</small>
+            </div>
+          </div>
+        </label>
+
+        <button class="btn-main" id="lobby-create-btn">🏠 Create Room</button>
+        <div class="lobby-divider">— or join a friend's room —</div>
+        <div class="lobby-join-row">
+          <input type="text" id="lobby-code-input" placeholder="Room code" maxlength="4" autocomplete="off"/>
+          <button class="btn-join" id="lobby-join-btn">Join →</button>
+        </div>
+        <div class="lobby-status" id="lobby-status-initial"></div>
+      </div>
+
+      <!-- ── HOST: waiting for guest ── -->
+      <div id="lobby-host-waiting" style="display:none;text-align:center">
+        <p class="tagline" style="margin-bottom:0.25rem">⏳ Waiting for opponent…</p>
+        <p style="color:var(--muted);font-size:0.9rem;margin-bottom:0.25rem">Share this code with your opponent:</p>
+        <div class="room-code-big" id="room-code-display" title="Click to copy"></div>
+        <div class="room-code-copied" id="copy-confirmation"></div>
+        <p style="color:var(--muted);font-size:0.8rem;margin-top:0.25rem">They enter it on the Join screen.</p>
+      </div>
+
+      <!-- ── HOST: opponent connected, ready to start ── -->
+      <div id="lobby-host-ready" style="display:none;text-align:center">
+        <div class="connected-badge" style="margin-bottom:1rem">🟢 <span id="opp-joined-name"></span> has joined!</div>
+        <p style="color:var(--muted);font-size:0.9rem;margin-bottom:1.25rem">Ready to battle? You go when you hit Start.</p>
+        <button class="btn-main" id="lobby-start-btn">⚔️ Start Duel</button>
+      </div>
+
+      <!-- ── GUEST: connected, waiting for host to start ── -->
+      <div id="lobby-guest-waiting" style="display:none;text-align:center">
+        <div class="connected-badge" style="margin-bottom:1rem">🟢 Connected to <span id="lobby-host-name-display"></span></div>
+        <p style="color:var(--muted);font-size:0.9rem">Waiting for them to start…</p>
+        <div class="lobby-spinner"></div>
+      </div>
+
+      <button class="btn-secondary" id="lobby-back-btn" style="margin-top:1rem">← Back</button>
+    </div>
+    <div class="quiz-footer">
+      Created by <a href="https://euobserver.com" target="_blank">Alejandro Tauber, EUobserver</a> ·
+      Data: <a href="https://docs.google.com/spreadsheets/d/1B-DRjkW1ah4nGk9HKz_asJBDg3ngivzywHPOW8zHwz0/edit" target="_blank">Valentin Dupouey's NGO spreadsheet</a>
+    </div>
+  </div>
+</div>
+
+<script>
+// ═══════════════════════════════════════════════════════════════
+//  CONFIG
+// ═══════════════════════════════════════════════════════════════
+const APPS_SCRIPT_URL = ''; // ← paste your Google Apps Script URL here
+
+// ═══════════════════════════════════════════════════════════════
+//  DATA  (394 entries, key_words pre-computed where matchable)
+// ═══════════════════════════════════════════════════════════════
+const EU_DATA = [
+  {
+    "acronym": "CEV",
+    "full_name": "Center for European Volunteeriing",
+    "hint": "Gives time away without expecting it back. Pan-European coordination.",
+    "key_words": [
+      "Center",
+      "European",
+      "Volunteeriing"
+    ]
+  },
+  {
+    "acronym": "CSE",
+    "full_name": "Civil Society Europe",
+    "hint": "The umbrella organisation for umbrella organisations.",
+    "key_words": [
+      "Civil",
+      "Society",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "CESES",
+    "full_name": "Confederation of European Senior Expert Services",
+    "hint": "Senior experts. Not retired — redeployed.",
+    "key_words": [
+      "Confederation",
+      "European",
+      "Senior",
+      "Expert",
+      "Services"
+    ]
+  },
+  {
+    "acronym": "EAP-CSF",
+    "full_name": "Eastern Partnership Civil Society Forum",
+    "hint": "Where civil society meets the eastern frontier. Figuratively.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECIT",
+    "full_name": "European citizens' rights,involvement and trust",
+    "hint": "Your EU passport promised these. Someone's still fighting for them.",
+    "key_words": null
+  },
+  {
+    "acronym": "FCE",
+    "full_name": "European Civic Forum",
+    "hint": "Civil, in both meanings of the word. Forum of it.",
+    "key_words": null
+  },
+  {
+    "acronym": "TGL",
+    "full_name": "The Good Lobby",
+    "hint": "Lobbying with the receipts on the table.",
+    "key_words": [
+      "The",
+      "Good",
+      "Lobby"
+    ]
+  },
+  {
+    "acronym": "ECVC",
+    "full_name": "European Coordination Via Campesina",
+    "hint": "Via Campesina's European cousin. Hoes and tractors optional.",
+    "key_words": [
+      "European",
+      "Coordination",
+      "Via",
+      "Campesina"
+    ]
+  },
+  {
+    "acronym": "HSI Europe",
+    "full_name": "Humane Society International - Europe",
+    "hint": "Humane to animals. The Society is international.",
+    "key_words": null
+  },
+  {
+    "acronym": "ENAR",
+    "full_name": "European Network Against Racism",
+    "hint": "Fights the thing in its own name. Last word.",
+    "key_words": [
+      "European",
+      "Network",
+      "Against",
+      "Racism"
+    ]
+  },
+  {
+    "acronym": "ERGO Network",
+    "full_name": "European Roma Grassroots Organisations Network",
+    "hint": "Roma rights. The logic follows.",
+    "key_words": null
+  },
+  {
+    "acronym": "ESAE",
+    "full_name": "European Society of Association Executives",
+    "hint": "The people who run the organisations that represent the people.",
+    "key_words": [
+      "European",
+      "Society",
+      "Association",
+      "Executives"
+    ]
+  },
+  {
+    "acronym": "CEC",
+    "full_name": "CEC European Managers",
+    "hint": "Manages the managers. European style.",
+    "key_words": null
+  },
+  {
+    "acronym": "UNITEE",
+    "full_name": "New European Business Confederation",
+    "hint": "Not a football club. New European Business.",
+    "key_words": null
+  },
+  {
+    "acronym": "TDH",
+    "full_name": "Terre des Hommes",
+    "hint": "French name. Very international. Very focused on small people.",
+    "key_words": [
+      "Terre",
+      "des",
+      "Hommes"
+    ]
+  },
+  {
+    "acronym": "CFJ-EN",
+    "full_name": "Child Friendly Justice European Network",
+    "hint": "Justice, made child-friendly. European network of it.",
+    "key_words": [
+      "Child",
+      "Friendly",
+      "Justice",
+      "European",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "COPE",
+    "full_name": "Children of Prisoners Europe",
+    "hint": "Children, but not the verb.",
+    "key_words": [
+      "Children",
+      "of",
+      "Prisoners",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "ACR+",
+    "full_name": "Association of Cities and Regions for sustainable Resource management",
+    "hint": "Cities and regions taking out the recycling. The plus means they mean it.",
+    "key_words": [
+      "Association",
+      "Cities",
+      "Regions"
+    ]
+  },
+  {
+    "acronym": "UECNA",
+    "full_name": "Union Européenne Contre les Nuisances des Avions",
+    "hint": "Same acronym, new name. Against aircraft noise. European.",
+    "key_words": [
+      "Union",
+      "Européenne",
+      "Contre",
+      "Nuisances",
+      "Avions"
+    ]
+  },
+  {
+    "acronym": "CEACSO",
+    "full_name": "Centre for the Advancement of Civil Society Organisations",
+    "hint": "Civil society advancing. A centre for the advancement of doing that.",
+    "key_words": null
+  },
+  {
+    "acronym": "CEDAG",
+    "full_name": "European Council for Non-Profit Organisations",
+    "hint": "Non-profits' own non-profit lobby.",
+    "key_words": null
+  },
+  {
+    "acronym": "C40",
+    "full_name": "C40 Cities",
+    "hint": "Forty cities. One climate anxiety. No country code.",
+    "key_words": [
+      "C40"
+    ]
+  },
+  {
+    "acronym": "CMW",
+    "full_name": "Carbon Market Watch",
+    "hint": "Stares at carbon markets so you don't have to.",
+    "key_words": [
+      "Carbon",
+      "Market",
+      "Watch"
+    ]
+  },
+  {
+    "acronym": "CAN Europe",
+    "full_name": "Climate Action Network Europe",
+    "hint": "Climate action. They believe they can.",
+    "key_words": null
+  },
+  {
+    "acronym": "CI Europe",
+    "full_name": "Conservation International Europe",
+    "hint": "Conservation. International. European chapter. Not a bank.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECOS",
+    "full_name": "Environmental Coalition on Standards",
+    "hint": "Making environmental standards standard. Coalition for it.",
+    "key_words": [
+      "Environmental",
+      "Coalition",
+      "on",
+      "Standards"
+    ]
+  },
+  {
+    "acronym": "EBCD",
+    "full_name": "European Bureau for Conservation and Development",
+    "hint": "Conservation and development in bureau form. Possibly a filing cabinet.",
+    "key_words": [
+      "European",
+      "Bureau",
+      "Conservation",
+      "Development"
+    ]
+  },
+  {
+    "acronym": "ECF",
+    "full_name": "European Climate Foundation",
+    "hint": "Climate, but financial. Foundation.",
+    "key_words": [
+      "European",
+      "Climate",
+      "Foundation"
+    ]
+  },
+  {
+    "acronym": "ECN",
+    "full_name": "European Compost Network",
+    "hint": "Rotting things, organised. Politically.",
+    "key_words": [
+      "European",
+      "Compost",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "ECF",
+    "full_name": "European Cyclists' Federation",
+    "hint": "Climate, but financial. Foundation.",
+    "key_words": [
+      "European",
+      "Cyclists'",
+      "Federation"
+    ]
+  },
+  {
+    "acronym": "EEB",
+    "full_name": "European Environmental Bureau",
+    "hint": "Brussels' greenest filing cabinet. Also an umbrella.",
+    "key_words": [
+      "European",
+      "Environmental",
+      "Bureau"
+    ]
+  },
+  {
+    "acronym": "EFCF",
+    "full_name": "European Federation of City Farms",
+    "hint": "Farms inside cities. European federation of them.",
+    "key_words": [
+      "European",
+      "Federation",
+      "City",
+      "Farms"
+    ]
+  },
+  {
+    "acronym": "ELSA",
+    "full_name": "European Land and Soil Alliance",
+    "hint": "Law students. European. Also a Disney queen.",
+    "key_words": [
+      "European",
+      "Land",
+      "Soil",
+      "Alliance"
+    ]
+  },
+  {
+    "acronym": "ESTELA",
+    "full_name": "European Solar Thermal Electricity Association",
+    "hint": "Solar panels on rooftops. Advocacy for more of them.",
+    "key_words": null
+  },
+  {
+    "acronym": "XR",
+    "full_name": "Extinction Rebellion",
+    "hint": "Two letters. Sticky strategy. Warm planet.",
+    "key_words": null
+  },
+  {
+    "acronym": "FFF",
+    "full_name": "Fridays for Future",
+    "hint": "A 15-year-old started it. Adults still haven't finished the job.",
+    "key_words": [
+      "Fridays",
+      "for",
+      "Future"
+    ]
+  },
+  {
+    "acronym": "NF",
+    "full_name": "Friends of Nature",
+    "hint": "Quite literally what it says. Friend of the thing.",
+    "key_words": null
+  },
+  {
+    "acronym": "FoE Europe",
+    "full_name": "Friends of the Earth Europe",
+    "hint": "Earth's European representative body.",
+    "key_words": null
+  },
+  {
+    "acronym": "GEN",
+    "full_name": "Global Ecovillage Network",
+    "hint": "Villages that opted out. Global network of them.",
+    "key_words": [
+      "Global",
+      "Ecovillage",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "GEN Europe",
+    "full_name": "Global Ecovillage Network Europe",
+    "hint": "Same, but with EU funding applications.",
+    "key_words": null
+  },
+  {
+    "acronym": "HEAL",
+    "full_name": "Health and Environment Alliance",
+    "hint": "Where epidemiologists and environmentalists share a whiteboard.",
+    "key_words": null
+  },
+  {
+    "acronym": "ICLEI",
+    "full_name": "Local Governments for Sustainability",
+    "hint": "Local governments, thinking globally. Confusingly named.",
+    "key_words": null
+  },
+  {
+    "acronym": "PAN Europe",
+    "full_name": "Pesticide Action Network Europe",
+    "hint": "Not cookware. The other kind of pan. Anti-pesticide.",
+    "key_words": null
+  },
+  {
+    "acronym": "PIK Potsdam",
+    "full_name": "Potsdam Institute for Climate Impact Research",
+    "hint": "Potsdam's scientists. Very good at bad news.",
+    "key_words": null
+  },
+  {
+    "acronym": "POW Europe",
+    "full_name": "Protect Our Winters Europe",
+    "hint": "Ski slopes. Melting. Someone organising against it.",
+    "key_words": null
+  },
+  {
+    "acronym": "SDG Watch",
+    "full_name": "SDG watch Europe",
+    "hint": "Watching the goals. Still watching. Very patient.",
+    "key_words": null
+  },
+  {
+    "acronym": "SAR",
+    "full_name": "Seas At Risk",
+    "hint": "The seas. Watched. With concern.",
+    "key_words": [
+      "Seas",
+      "At",
+      "Risk"
+    ]
+  },
+  {
+    "acronym": "SEI",
+    "full_name": "Stockholm Environment Institute",
+    "hint": "Stockholm's environmental conscience. Institutionalised.",
+    "key_words": [
+      "Stockholm",
+      "Environment",
+      "Institute"
+    ]
+  },
+  {
+    "acronym": "E3G",
+    "full_name": "Third Generation Environmentalism",
+    "hint": "Three generations in. Still optimistic, somehow.",
+    "key_words": null
+  },
+  {
+    "acronym": "T&E",
+    "full_name": "Transport and Environment",
+    "hint": "Wants your car to be embarrassed of itself. Transport and something.",
+    "key_words": [
+      "Transport",
+      "Environment"
+    ]
+  },
+  {
+    "acronym": "WCMC Europe",
+    "full_name": "WCMC Europe",
+    "hint": "Conservation data. Monitored. Worldwide. European chapter.",
+    "key_words": null
+  },
+  {
+    "acronym": "WWF EPO",
+    "full_name": "World Wide Fund For Nature - European Policy Office",
+    "hint": "The panda people, Brussels branch. Policy, not pandas.",
+    "key_words": [
+      "World",
+      "Wide",
+      "Fund",
+      "European",
+      "Policy",
+      "Office"
+    ]
+  },
+  {
+    "acronym": "ZWE",
+    "full_name": "Zero Waste Europe",
+    "hint": "Allergic to landfills. European.",
+    "key_words": [
+      "Zero",
+      "Waste",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "BEUC",
+    "full_name": "Bureau Europeen des Unions des consommateurs / The European Consumer Organisation",
+    "hint": "Your rights as a consumer. In French, first.",
+    "key_words": [
+      "Bureau",
+      "Europeen",
+      "Unions",
+      "consommateurs"
+    ]
+  },
+  {
+    "acronym": "CAE",
+    "full_name": "Culture Action Europe",
+    "hint": "Culture. In action. European.",
+    "key_words": [
+      "Culture",
+      "Action",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "EJN",
+    "full_name": "Europe Jazz Network",
+    "hint": "Jazz, but networked. European scale.",
+    "key_words": [
+      "Europe",
+      "Jazz",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "AEC",
+    "full_name": "European Association of Conservatoires",
+    "hint": "Where conservatoires argue about conserving the curriculum.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECC",
+    "full_name": "European Centre for Culture",
+    "hint": "The centre of culture. European. Literally a centre.",
+    "key_words": [
+      "European",
+      "Centre",
+      "Culture"
+    ]
+  },
+  {
+    "acronym": "ECHO",
+    "full_name": "European Concert Hall Organisation",
+    "hint": "Not the myth. Concert halls. European. Organised.",
+    "key_words": [
+      "European",
+      "Concert",
+      "Hall",
+      "Organisation"
+    ]
+  },
+  {
+    "acronym": "CEATL",
+    "full_name": "European Council of Associations of Literary Translators",
+    "hint": "Translators of literature. Their own council. Translated.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECHN",
+    "full_name": "European Creative Hubs Network",
+    "hint": "Creative hubs. Networked. European.",
+    "key_words": [
+      "European",
+      "Creative",
+      "Hubs",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "ECF",
+    "full_name": "European Cultural Foundation",
+    "hint": "Climate, but financial. Foundation.",
+    "key_words": [
+      "European",
+      "Cultural",
+      "Foundation"
+    ]
+  },
+  {
+    "acronym": "EDN",
+    "full_name": "European Dancehouse Network",
+    "hint": "Dance. European. Network. In that order.",
+    "key_words": [
+      "European",
+      "Dancehouse",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "REMA",
+    "full_name": "European Early Music Network",
+    "hint": "Early music. Still networked. Historically.",
+    "key_words": null
+  },
+  {
+    "acronym": "EFHA",
+    "full_name": "European Fashion Heritage Association",
+    "hint": "Fashion with a past. European. Heritage.",
+    "key_words": [
+      "European",
+      "Fashion",
+      "Heritage",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EFNYO",
+    "full_name": "European Federation of National Youth Orchestras",
+    "hint": "Youth orchestras. National. European. Federation. Many violins.",
+    "key_words": [
+      "European",
+      "Federation",
+      "National",
+      "Youth",
+      "Orchestras"
+    ]
+  },
+  {
+    "acronym": "EFA-AEF",
+    "full_name": "European Festival Association",
+    "hint": "Festivals. European. Association. Bilingual acronym.",
+    "key_words": null
+  },
+  {
+    "acronym": "EFAD",
+    "full_name": "European Film Agencies",
+    "hint": "Film funding bodies. European. Many competing.",
+    "key_words": null
+  },
+  {
+    "acronym": "EFN",
+    "full_name": "European Folk Network",
+    "hint": "Nurses. European. Federation. Many shifts.",
+    "key_words": [
+      "European",
+      "Folk",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "EuFoA",
+    "full_name": "European Friends of Armenia",
+    "hint": "Friendship with one specific country. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "GESAC",
+    "full_name": "European Grouping of Societies of Authors and Composers",
+    "hint": "Making sure authors get paid. Slowly. European grouping.",
+    "key_words": null
+  },
+  {
+    "acronym": "ELIA",
+    "full_name": "European League of Institutes of the Arts",
+    "hint": "Art schools. European league of them.",
+    "key_words": [
+      "European",
+      "League",
+      "Institutes",
+      "Arts"
+    ]
+  },
+  {
+    "acronym": "EMC",
+    "full_name": "European Music Council",
+    "hint": "Music. European. Council. Not a record label.",
+    "key_words": [
+      "European",
+      "Music",
+      "Council"
+    ]
+  },
+  {
+    "acronym": "AMATEO",
+    "full_name": "European Network for Active Participation in Cultural Activities",
+    "hint": "Participation in culture. Active. European network for it.",
+    "key_words": null
+  },
+  {
+    "acronym": "RESEO",
+    "full_name": "European Network for Opera and Dance Education",
+    "hint": "Opera education. European. Network. Very high notes.",
+    "key_words": null
+  },
+  {
+    "acronym": "ENCC",
+    "full_name": "European Network of Cultural Centres",
+    "hint": "Cultural centres. European. Network. Many of them.",
+    "key_words": [
+      "European",
+      "Network",
+      "Cultural",
+      "Centres"
+    ]
+  },
+  {
+    "acronym": "ACCR",
+    "full_name": "European Network of Cultural Centres-Historic Monuments",
+    "hint": "Same as ENCC, but in historic monuments.",
+    "key_words": null
+  },
+  {
+    "acronym": "ETC",
+    "full_name": "European Theatre Convention",
+    "hint": "Theatre. European. Convention. Very dramatic.",
+    "key_words": [
+      "European",
+      "Theatre",
+      "Convention"
+    ]
+  },
+  {
+    "acronym": "EEOFE",
+    "full_name": "Eyes & Ears Europe – Association for the Design, Promotion and Marketing of Audiovisual Media",
+    "hint": "Eyes and ears. Broadcasting. Design. Marketing. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "FEST Network",
+    "full_name": "Federation for European Storytelling",
+    "hint": "Storytelling. Federation for it. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "IAA Europe",
+    "full_name": "International Association of Art (IAA) Europe",
+    "hint": "Art. International. European. Association.",
+    "key_words": null
+  },
+  {
+    "acronym": "IYMF",
+    "full_name": "International Yehudi Menuhin Foundation",
+    "hint": "Named after a famous violinist. International. Foundation.",
+    "key_words": [
+      "International",
+      "Yehudi",
+      "Menuhin",
+      "Foundation"
+    ]
+  },
+  {
+    "acronym": "PEARLE*",
+    "full_name": "Live Performance Europe (Performing Arts Employers Association League Europe)",
+    "hint": "Performing arts employers. With an asterisk, even in the name.",
+    "key_words": null
+  },
+  {
+    "acronym": "NEMO",
+    "full_name": "Network of European Museum Organisations",
+    "hint": "Museums. European network. No fish.",
+    "key_words": [
+      "Network",
+      "European",
+      "Museum",
+      "Organisations"
+    ]
+  },
+  {
+    "acronym": "RCE",
+    "full_name": "Relais Culture Europe",
+    "hint": "Cultural relay. European. In French.",
+    "key_words": [
+      "Relais",
+      "Culture",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "EUROMIL",
+    "full_name": "European Organisation of Military Associations and Trade Unions",
+    "hint": "Where generals and trade unionists reach an unusual consensus.",
+    "key_words": null
+  },
+  {
+    "acronym": "ALDA",
+    "full_name": "European Association for Local Democracy",
+    "hint": "Local democracy. European. Association. Very local.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECAS",
+    "full_name": "European Citizen Action Service",
+    "hint": "EU citizenship, made slightly less confusing.",
+    "key_words": [
+      "European",
+      "Citizen",
+      "Action",
+      "Service"
+    ]
+  },
+  {
+    "acronym": "EHF",
+    "full_name": "European Humanist Federation",
+    "hint": "Without gods, but with principles. European.",
+    "key_words": [
+      "European",
+      "Humanist",
+      "Federation"
+    ]
+  },
+  {
+    "acronym": "EPD",
+    "full_name": "European Partnership for Democracy",
+    "hint": "Democracy. Partnership. European style.",
+    "key_words": [
+      "European",
+      "Partnership",
+      "Democracy"
+    ]
+  },
+  {
+    "acronym": "FIDE",
+    "full_name": "Federation for Innovation in Democracy - Europe",
+    "hint": "Innovation in democracy. Federation for it. European.",
+    "key_words": [
+      "Federation",
+      "Innovation",
+      "Democracy",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "FoE",
+    "full_name": "Friends of Europe",
+    "hint": "Pro-European. Friends of the project itself.",
+    "key_words": [
+      "Friends",
+      "of",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "TI EU",
+    "full_name": "Transparency International EU",
+    "hint": "Counting corruption since 1993. Still busy.",
+    "key_words": null
+  },
+  {
+    "acronym": "WVI",
+    "full_name": "World vision",
+    "hint": "World vision. International. Charitable.",
+    "key_words": null
+  },
+  {
+    "acronym": "EDRi",
+    "full_name": "European Digital Rights",
+    "hint": "Your digital rights. Someone has to want them.",
+    "key_words": null
+  },
+  {
+    "acronym": "VOW",
+    "full_name": "Voices of The World",
+    "hint": "Voices. The whole world's.",
+    "key_words": [
+      "Voices",
+      "of",
+      "World"
+    ]
+  },
+  {
+    "acronym": "AE",
+    "full_name": "Autism-Europe",
+    "hint": "On the spectrum of European advocacy.",
+    "key_words": null
+  },
+  {
+    "acronym": "BIF-EC",
+    "full_name": "Brain Injured and Families - European Confederation",
+    "hint": "Brain injuries. Families. European confederation.",
+    "key_words": [
+      "Brain",
+      "Injured",
+      "Families",
+      "European",
+      "Confederation"
+    ]
+  },
+  {
+    "acronym": "CP-ECA",
+    "full_name": "Cerebral Palsy - European Communities Association",
+    "hint": "Cerebral palsy. European communities. Association.",
+    "key_words": [
+      "Cerebral",
+      "Palsy",
+      "European",
+      "Communities",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EURO-CIU",
+    "full_name": "European Association of Cochlear Implant Users",
+    "hint": "Cochlear implants. European union of users.",
+    "key_words": null
+  },
+  {
+    "acronym": "EASPD",
+    "full_name": "European Association of Service Providers for Personns with Disabiliities",
+    "hint": "Provides services to people who need them. European. Association.",
+    "key_words": [
+      "European",
+      "Association",
+      "Service",
+      "Providers",
+      "Disabiliities"
+    ]
+  },
+  {
+    "acronym": "EBU",
+    "full_name": "European Blind Union",
+    "hint": "Not the Eurovision one. The blind one. Union.",
+    "key_words": [
+      "European",
+      "Blind",
+      "Union"
+    ]
+  },
+  {
+    "acronym": "EUCAP",
+    "full_name": "European Council of Autistic People",
+    "hint": "Autistic people. European council. Speaks for itself.",
+    "key_words": null
+  },
+  {
+    "acronym": "EDF",
+    "full_name": "European Disability Forum",
+    "hint": "Disability. Forum. European. Not electricity.",
+    "key_words": [
+      "European",
+      "Disability",
+      "Forum"
+    ]
+  },
+  {
+    "acronym": "EDSA",
+    "full_name": "European Down Syndrom Association",
+    "hint": "Down syndrome. European. Association. One chromosome more.",
+    "key_words": [
+      "European",
+      "Down",
+      "Syndrom",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EDA",
+    "full_name": "European Dyslexia Association",
+    "hint": "Dyslexia. European. Association. Letters matter.",
+    "key_words": [
+      "European",
+      "Dyslexia",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EFHOH",
+    "full_name": "European Federation of Hard of Hearing",
+    "hint": "Hard of hearing. European. Federation. Loud advocacy.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Hard",
+      "of",
+      "Hearing"
+    ]
+  },
+  {
+    "acronym": "ENUSP",
+    "full_name": "European Network of (ex)users and survivors of psychiatry (ENUSP)",
+    "hint": "Ex-patients of psychiatry. Now an organised network. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "ENIL",
+    "full_name": "European Network on Independent Living",
+    "hint": "Independent living. European. Network. On their own terms.",
+    "key_words": [
+      "European",
+      "Network",
+      "Independent",
+      "Living"
+    ]
+  },
+  {
+    "acronym": "EUD",
+    "full_name": "European Union of the Deaf",
+    "hint": "Deaf. European. Union. Sign here.",
+    "key_words": [
+      "European",
+      "Union",
+      "Deaf"
+    ]
+  },
+  {
+    "acronym": "DEAL",
+    "full_name": "Donut Economics Action Lab",
+    "hint": "Economics shaped like a pastry. Action lab.",
+    "key_words": [
+      "Donut",
+      "Economics",
+      "Action",
+      "Lab"
+    ]
+  },
+  {
+    "acronym": "ATEE",
+    "full_name": "Association for Teacher Education in Europe",
+    "hint": "Teaching teachers. European. Association.",
+    "key_words": [
+      "Association",
+      "Teacher",
+      "Education",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "CIFE",
+    "full_name": "Centre international de formation européenne",
+    "hint": "European formation. Internationally minded. French first.",
+    "key_words": [
+      "Centre",
+      "international",
+      "formation",
+      "européenne"
+    ]
+  },
+  {
+    "acronym": "DARE",
+    "full_name": "Democracy and Human Rights Education in Europe",
+    "hint": "Democracy taught in classrooms. European.",
+    "key_words": [
+      "Democracy",
+      "and",
+      "Rights",
+      "Education"
+    ]
+  },
+  {
+    "acronym": "Euroclio",
+    "full_name": "European Assocation of History Educators",
+    "hint": "History teachers. European. Association. Learning from the past.",
+    "key_words": null
+  },
+  {
+    "acronym": "EAIE",
+    "full_name": "European Association for International Education",
+    "hint": "International education. European association. Many conferences.",
+    "key_words": [
+      "European",
+      "Association",
+      "International",
+      "Education"
+    ]
+  },
+  {
+    "acronym": "EAEA",
+    "full_name": "European Association for the Education of Adults",
+    "hint": "Arts and entertainment. European. Alliance. Showbusiness.",
+    "key_words": [
+      "European",
+      "Association",
+      "Education",
+      "Adults"
+    ]
+  },
+  {
+    "acronym": "AEDE",
+    "full_name": "European Association of Education",
+    "hint": "Education. European. Association. In that order.",
+    "key_words": null
+  },
+  {
+    "acronym": "EVBB",
+    "full_name": "European Association of Institutes for Vocational Training",
+    "hint": "Vocational training institutes. European. Association. Practical.",
+    "key_words": null
+  },
+  {
+    "acronym": "EURASHE",
+    "full_name": "European Association of Institutions in Higher Education",
+    "hint": "Higher education institutions. European. Association. Very institutional.",
+    "key_words": null
+  },
+  {
+    "acronym": "EARLALL",
+    "full_name": "European Association of Regional and Local Authorities for Lifelong Learning",
+    "hint": "Regional authorities. Lifelong learning. European. Seven letters of commitment.",
+    "key_words": [
+      "European",
+      "Association",
+      "Regional",
+      "Local",
+      "Authorities",
+      "Lifelong",
+      "Learning"
+    ]
+  },
+  {
+    "acronym": "ECSWE",
+    "full_name": "European Council for Steiner Waldorf Education",
+    "hint": "Waldorf schools. European. Council. Rudolf Steiner approved.",
+    "key_words": [
+      "European",
+      "Council",
+      "Steiner",
+      "Waldorf",
+      "Education"
+    ]
+  },
+  {
+    "acronym": "ECNAIS",
+    "full_name": "European Council of National Associations of Independent Schools",
+    "hint": "Independent schools. National associations. European council.",
+    "key_words": [
+      "European",
+      "Council",
+      "National",
+      "Associations",
+      "Independent",
+      "Schools"
+    ]
+  },
+  {
+    "acronym": "DLEARN",
+    "full_name": "European Digital Learning Network",
+    "hint": "Digital learning. European. Network. Online.",
+    "key_words": null
+  },
+  {
+    "acronym": "EDEN",
+    "full_name": "European Distance and E-Learning Network",
+    "hint": "Distance learning. European. E-learning. Network.",
+    "key_words": [
+      "European",
+      "Distance",
+      "E-Learning",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "FEDEC",
+    "full_name": "European Federation of Professional Circus Schools",
+    "hint": "Circus schools. European. Federation. Actually.",
+    "key_words": null
+  },
+  {
+    "acronym": "EFFE",
+    "full_name": "European Forum for Freedom in Education",
+    "hint": "Freedom in education. European forum for it.",
+    "key_words": [
+      "European",
+      "Forum",
+      "for",
+      "Education"
+    ]
+  },
+  {
+    "acronym": "EfVET",
+    "full_name": "European Forum of Technical and Vocational Education and Training",
+    "hint": "Vocational education and training. European. Forum. Practical.",
+    "key_words": [
+      "European",
+      "Forum",
+      "Vocational",
+      "Education",
+      "Training"
+    ]
+  },
+  {
+    "acronym": "EUNET",
+    "full_name": "European Network for Education and Training",
+    "hint": "Education. Training. European. Network. Both.",
+    "key_words": null
+  },
+  {
+    "acronym": "EPA",
+    "full_name": "European Parents Association",
+    "hint": "Parents. European. Association. Representing the home team.",
+    "key_words": [
+      "European",
+      "Parents",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "ESHA",
+    "full_name": "European School Head Association",
+    "hint": "School heads. European. Association. Principals.",
+    "key_words": [
+      "European",
+      "School",
+      "Head",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EUA",
+    "full_name": "European University Association",
+    "hint": "Universities. European. Association. Academic.",
+    "key_words": [
+      "European",
+      "University",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EUCA",
+    "full_name": "European University Colleges Association",
+    "hint": "University colleges. European. Association. Not quite universities.",
+    "key_words": [
+      "European",
+      "University",
+      "Colleges",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EUCEN",
+    "full_name": "European university continuing education network",
+    "hint": "Continuing education. European. Network. Keeps going.",
+    "key_words": [
+      "European",
+      "university",
+      "continuing",
+      "education",
+      "network"
+    ]
+  },
+  {
+    "acronym": "EUF",
+    "full_name": "European University Foundation",
+    "hint": "University foundation. European. For universities.",
+    "key_words": [
+      "European",
+      "University",
+      "Foundation"
+    ]
+  },
+  {
+    "acronym": "EVTA",
+    "full_name": "European Vocational Training Association",
+    "hint": "Vocational training. European. Association. Practical.",
+    "key_words": [
+      "European",
+      "Vocational",
+      "Training",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "FREREF",
+    "full_name": "Foundation of European Regions for Research in Education and Training",
+    "hint": "Regions. Research. Education. Foundation. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "L4WB-F",
+    "full_name": "Learning For Well-being Foundation",
+    "hint": "Learning for wellbeing. Foundation. Four letters, one hyphen.",
+    "key_words": null
+  },
+  {
+    "acronym": "LLLP",
+    "full_name": "Lifelong Learnning Platform",
+    "hint": "Lifelong learning. Platform. Three Ls. Still learning.",
+    "key_words": null
+  },
+  {
+    "acronym": "UNICA",
+    "full_name": "Network of Universities from the Capitals of Europe",
+    "hint": "University network. Capitals of Europe. Prestige.",
+    "key_words": null
+  },
+  {
+    "acronym": "QUEST",
+    "full_name": "Quality Education in Europe for Sustainable Social Transformation",
+    "hint": "Quality education. European. Sustainable social transformation.",
+    "key_words": null
+  },
+  {
+    "acronym": "SIRIUS",
+    "full_name": "Sirius",
+    "hint": "Education policy. For migrants. Named after a star.",
+    "key_words": null
+  },
+  {
+    "acronym": "ELEC",
+    "full_name": "European League of Economic Cooperation",
+    "hint": "Economic cooperation. European. League. Old school.",
+    "key_words": [
+      "European",
+      "League",
+      "Economic",
+      "Cooperation"
+    ]
+  },
+  {
+    "acronym": "UECNA",
+    "full_name": "European Union Against Aircraft Nuisances",
+    "hint": "Same acronym, new name. Against aircraft noise. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "FERN",
+    "full_name": "Fern",
+    "hint": "Forests and the EU. Someone has to watch both.",
+    "key_words": null
+  },
+  {
+    "acronym": "IEEP",
+    "full_name": "Institute for European Environmental Policy (IEEP)",
+    "hint": "Environmental policy. European. Institute. Independent.",
+    "key_words": [
+      "Institute",
+      "European",
+      "Environmental",
+      "Policy"
+    ]
+  },
+  {
+    "acronym": "Equinet",
+    "full_name": "European Network of Equality Bodies",
+    "hint": "Equality bodies. European. Network. Equitable.",
+    "key_words": null
+  },
+  {
+    "acronym": "AIACE",
+    "full_name": "International Association of Former Officials of the European Union",
+    "hint": "Former EU officials. International. Association. Retired but networked.",
+    "key_words": null
+  },
+  {
+    "acronym": "COMECE",
+    "full_name": "Commission of the Bishops’ Conferences of the European Union",
+    "hint": "The bishops. European Union chapter. Mitre optional.",
+    "key_words": null
+  },
+  {
+    "acronym": "EEA",
+    "full_name": "European Evangelical Alliance",
+    "hint": "Not the environmental agency. The evangelical one.",
+    "key_words": [
+      "European",
+      "Evangelical",
+      "Alliance"
+    ]
+  },
+  {
+    "acronym": "EFOMW",
+    "full_name": "European Forum of Muslim Women",
+    "hint": "Muslim women. European. Forum. Speaking up.",
+    "key_words": [
+      "European",
+      "Forum",
+      "of",
+      "Muslim",
+      "Women"
+    ]
+  },
+  {
+    "acronym": "ENORB",
+    "full_name": "European Network on Religion and Belief",
+    "hint": "Religion and belief. European. Network. All flavours.",
+    "key_words": [
+      "European",
+      "Network",
+      "on",
+      "Religion",
+      "Belief"
+    ]
+  },
+  {
+    "acronym": "QCEA",
+    "full_name": "Quaker council for european affairs",
+    "hint": "Quakers. Brussels office. Yes, really. Peace and quiet.",
+    "key_words": [
+      "Quaker",
+      "council",
+      "european",
+      "affairs"
+    ]
+  },
+  {
+    "acronym": "FWE",
+    "full_name": "Food and Water Action Europe",
+    "hint": "Food and water. Action. European. Basic necessities, organised.",
+    "key_words": [
+      "Food",
+      "Water",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "AFEM",
+    "full_name": "Association of Women of Southern Europe",
+    "hint": "Women. Southern Europe. Association. Meridional.",
+    "key_words": null
+  },
+  {
+    "acronym": "BPW Europe",
+    "full_name": "Business & Professional Women Europe",
+    "hint": "Professional women. Business. European. Networking with purpose.",
+    "key_words": null
+  },
+  {
+    "acronym": "EndFGM EU",
+    "full_name": "End Female Genital Mutilation European Network / End FGM",
+    "hint": "The name is the mission. European. End it.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECWT",
+    "full_name": "European Centre for Women and Technology",
+    "hint": "Women and technology. European. Centre. The gap, addressed.",
+    "key_words": [
+      "European",
+      "Centre",
+      "Women",
+      "Technology"
+    ]
+  },
+  {
+    "acronym": "ECICW",
+    "full_name": "European Centre of the International Council of Women",
+    "hint": "International council of women. European centre of it.",
+    "key_words": [
+      "European",
+      "Centre",
+      "International",
+      "Council",
+      "Women"
+    ]
+  },
+  {
+    "acronym": "ECWF",
+    "full_name": "European Council of WIZO Federations",
+    "hint": "WIZO federations. European council. Wizo is the clue.",
+    "key_words": [
+      "European",
+      "Council",
+      "WIZO",
+      "Federations"
+    ]
+  },
+  {
+    "acronym": "FEFAF",
+    "full_name": "European Federation of Parents and Carers at Home",
+    "hint": "Parents at home. European. Federation. The invisible workforce.",
+    "key_words": null
+  },
+  {
+    "acronym": "EGLSF",
+    "full_name": "European Gay and Lesbian Sport Federation",
+    "hint": "LGBTQ sport. European. Federation. Competing.",
+    "key_words": [
+      "European",
+      "Gay",
+      "Lesbian",
+      "Sport",
+      "Federation"
+    ]
+  },
+  {
+    "acronym": "WIL Europe",
+    "full_name": "European Network for Women in Leadership",
+    "hint": "Women in leadership. European. Network. Climbing.",
+    "key_words": null
+  },
+  {
+    "acronym": "EPOA",
+    "full_name": "European Pride Organisers Association",
+    "hint": "Pride. Organised. European association.",
+    "key_words": [
+      "European",
+      "Pride",
+      "Organisers",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "ILGA Europe",
+    "full_name": "European Region of the International Lesbian and Gay Association",
+    "hint": "Lesbian. Gay. Bisexual. International. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "EWL",
+    "full_name": "European Women's Lobby",
+    "hint": "Women. Lobby. European. Since 1990.",
+    "key_words": [
+      "European",
+      "Women's",
+      "Lobby"
+    ]
+  },
+  {
+    "acronym": "NELFA",
+    "full_name": "Network of European LGBTIQ* Families Associations",
+    "hint": "LGBTIQ families. European. Network. Alphabet families.",
+    "key_words": [
+      "Network",
+      "European",
+      "LGBTIQ*",
+      "Families",
+      "Associations"
+    ]
+  },
+  {
+    "acronym": "ORAM",
+    "full_name": "Organization for Refuge Asylum and Migration",
+    "hint": "Refuge. Asylum. Migration. Organisation.",
+    "key_words": [
+      "Organization",
+      "Refuge",
+      "Asylum",
+      "Migration"
+    ]
+  },
+  {
+    "acronym": "TGEU",
+    "full_name": "Transgender Europe",
+    "hint": "Trans. Europe. That's the whole clue.",
+    "key_words": null
+  },
+  {
+    "acronym": "UWE",
+    "full_name": "University Women of Europe",
+    "hint": "University women. European. Union of them.",
+    "key_words": [
+      "University",
+      "Women",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "EAH",
+    "full_name": "Action Européen des Handicapées",
+    "hint": "Handicapées. European action. French first.",
+    "key_words": null
+  },
+  {
+    "acronym": "AE",
+    "full_name": "Alzheimer Europe",
+    "hint": "On the spectrum of European advocacy.",
+    "key_words": [
+      "Alzheimer",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "AOECS",
+    "full_name": "Association of European Coeliac Societies",
+    "hint": "Coeliac societies. European. Association. Gluten-free at a European scale.",
+    "key_words": [
+      "Association",
+      "of",
+      "European",
+      "Coeliac",
+      "Societies"
+    ]
+  },
+  {
+    "acronym": "CYE",
+    "full_name": "Coeliac Youth of Europe",
+    "hint": "Coeliac. Young. European. No bread for them.",
+    "key_words": [
+      "Coeliac",
+      "Youth",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "CED",
+    "full_name": "Council of European Dentists",
+    "hint": "Dentists. European. Council. Smile.",
+    "key_words": [
+      "Council",
+      "European",
+      "Dentists"
+    ]
+  },
+  {
+    "acronym": "CF Europe",
+    "full_name": "Cystic Fybrosis Europe",
+    "hint": "Cystic fibrosis. European. The lungs, organised.",
+    "key_words": null
+  },
+  {
+    "acronym": "DiCE",
+    "full_name": "Digestive Cancers Europe",
+    "hint": "Digestive cancers. European. A gamble worth fighting.",
+    "key_words": null
+  },
+  {
+    "acronym": "DPI Europe",
+    "full_name": "Disability International People Europe",
+    "hint": "Disability people. International. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "DE",
+    "full_name": "Dystonia Europe",
+    "hint": "Dystonia. European. Two letters, many movements.",
+    "key_words": [
+      "Dystonia",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "EATG",
+    "full_name": "European Aids Treatment Group",
+    "hint": "AIDS treatment. European advocacy group.",
+    "key_words": [
+      "European",
+      "Aids",
+      "Treatment",
+      "Group"
+    ]
+  },
+  {
+    "acronym": "EAMDA",
+    "full_name": "European Alliance of Neuromuscular Disorders Associations",
+    "hint": "Neuromuscular disorders. Alliance. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECPC",
+    "full_name": "European Cancer Patient Coalition",
+    "hint": "Cancer patients. Coalition. European.",
+    "key_words": [
+      "European",
+      "Cancer",
+      "Patient",
+      "Coalition"
+    ]
+  },
+  {
+    "acronym": "ECDA",
+    "full_name": "European Chronic Disease Alliance",
+    "hint": "Chronic disease. Alliance. European.",
+    "key_words": [
+      "European",
+      "Chronic",
+      "Disease",
+      "Alliance"
+    ]
+  },
+  {
+    "acronym": "ECO",
+    "full_name": "European Cleft Organisation",
+    "hint": "Cleft. Organisation. European. The O is also a clue.",
+    "key_words": [
+      "European",
+      "Cleft",
+      "Organisation"
+    ]
+  },
+  {
+    "acronym": "ECHDO",
+    "full_name": "European Congenital Heart Disease Organisation",
+    "hint": "Congenital heart disease. European organisation.",
+    "key_words": [
+      "European",
+      "Congenital",
+      "Heart",
+      "Disease",
+      "Organisation"
+    ]
+  },
+  {
+    "acronym": "EFA",
+    "full_name": "European Federation of Allergy and Airways Diseases Patients' Associations",
+    "hint": "Allergies and airways. European federation. Breathe.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Allergy"
+    ]
+  },
+  {
+    "acronym": "EUFAMI",
+    "full_name": "European Federation of Associations of Families of People with Mental Illness",
+    "hint": "Families. Mental illness. European. Federation.",
+    "key_words": null
+  },
+  {
+    "acronym": "EFAPH",
+    "full_name": "European Federation of Associations of Patients with Haemochromatosis",
+    "hint": "Haemochromatosis patients. European federation. Rare but organised.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Associations",
+      "Patients",
+      "Haemochromatosis"
+    ]
+  },
+  {
+    "acronym": "EFCCA",
+    "full_name": "European Federation of Crohn's and Ulcerative Colitis Associations",
+    "hint": "Crohn's and colitis. European federation. Inflammatory.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Crohn's",
+      "Colitis",
+      "Associations"
+    ]
+  },
+  {
+    "acronym": "EFHPA",
+    "full_name": "European Federation of Homeopathic Patients' Associations",
+    "hint": "Homeopathic patients. European federation. Alternative views.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Homeopathic",
+      "Patients'",
+      "Associations"
+    ]
+  },
+  {
+    "acronym": "EFNA",
+    "full_name": "European Federation of Neurological Associations",
+    "hint": "Neurological associations. European federation. Connected.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Neurological",
+      "Associations"
+    ]
+  },
+  {
+    "acronym": "EFN",
+    "full_name": "European Federation of Nurses",
+    "hint": "Nurses. European. Federation. Many shifts.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Nurses"
+    ]
+  },
+  {
+    "acronym": "FEPEDA",
+    "full_name": "European Federation of Parents of Hearing Impaired Children",
+    "hint": "Parents of hearing impaired children. European federation.",
+    "key_words": null
+  },
+  {
+    "acronym": "FH Europe",
+    "full_name": "European FH Patient Network",
+    "hint": "Familial hypercholesterolaemia. European patient network. Heart.",
+    "key_words": null
+  },
+  {
+    "acronym": "EHC",
+    "full_name": "European Haemophilia Consortium",
+    "hint": "Haemophilia. European consortium. Bleeding-edge advocacy.",
+    "key_words": [
+      "European",
+      "Haemophilia",
+      "Consortium"
+    ]
+  },
+  {
+    "acronym": "EHMA",
+    "full_name": "European Health Management Association",
+    "hint": "Health management. European association. Managing health.",
+    "key_words": [
+      "European",
+      "Health",
+      "Management",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EHLTF",
+    "full_name": "European Heart and Lung Transplant Federation",
+    "hint": "Heart and lung transplant. European federation. Life-giving.",
+    "key_words": [
+      "European",
+      "Heart",
+      "Lung",
+      "Transplant",
+      "Federation"
+    ]
+  },
+  {
+    "acronym": "EHN",
+    "full_name": "European Heart Network",
+    "hint": "Heart. European. Network. Beating.",
+    "key_words": [
+      "European",
+      "Heart",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "EIWH",
+    "full_name": "European Institute of Women's Health",
+    "hint": "Women's health. European institute. Specifically women's.",
+    "key_words": [
+      "European",
+      "Institute",
+      "Women's",
+      "Health"
+    ]
+  },
+  {
+    "acronym": "EKPF",
+    "full_name": "European Kidney Patients' Federation",
+    "hint": "Kidney patients. European federation. Filtered.",
+    "key_words": [
+      "European",
+      "Kidney",
+      "Patients'",
+      "Federation"
+    ]
+  },
+  {
+    "acronym": "ELPA",
+    "full_name": "European Liver Patients’ Association",
+    "hint": "Liver patients. European association. Vital organ lobby.",
+    "key_words": [
+      "European",
+      "Liver",
+      "Patients’",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EMHA",
+    "full_name": "European Migraine and Headache Alliance",
+    "hint": "Migraine and headache. European alliance. Pounding away.",
+    "key_words": [
+      "European",
+      "Migraine",
+      "Headache",
+      "Alliance"
+    ]
+  },
+  {
+    "acronym": "EMSP",
+    "full_name": "European Multiple Sclerosis Platform",
+    "hint": "Multiple sclerosis. European platform. Progressive.",
+    "key_words": [
+      "European",
+      "Multiple",
+      "Sclerosis",
+      "Platform"
+    ]
+  },
+  {
+    "acronym": "ENFA",
+    "full_name": "European Network of Fibromyalgia Associations",
+    "hint": "Fibromyalgia. European network. Association.",
+    "key_words": [
+      "European",
+      "Network",
+      "Fibromyalgia",
+      "Associations"
+    ]
+  },
+  {
+    "acronym": "EPDA",
+    "full_name": "European Parkinson's Disease Association",
+    "hint": "Parkinson's disease. European association. Advocating.",
+    "key_words": [
+      "European",
+      "Parkinson's",
+      "Disease",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EPF",
+    "full_name": "European Parliamentary Forum for Sexual and Reproductive Rights",
+    "hint": "Reproductive rights. European parliamentary forum.",
+    "key_words": [
+      "European",
+      "Parliamentary",
+      "Forum"
+    ]
+  },
+  {
+    "acronym": "EPF",
+    "full_name": "European Patients' Forum",
+    "hint": "Reproductive rights. European parliamentary forum.",
+    "key_words": [
+      "European",
+      "Patients'",
+      "Forum"
+    ]
+  },
+  {
+    "acronym": "EUROPA Uomo",
+    "full_name": "European Prostate Cancer Coalition",
+    "hint": "Prostate cancer. European. Uomo is Italian for man.",
+    "key_words": null
+  },
+  {
+    "acronym": "EPHA",
+    "full_name": "European Public Health Alliance",
+    "hint": "Public health. European. Alliance. Broad scope.",
+    "key_words": [
+      "European",
+      "Public",
+      "Health",
+      "Alliance"
+    ]
+  },
+  {
+    "acronym": "ERS",
+    "full_name": "European Respiratory Society",
+    "hint": "Respiratory. European. Society. Breathing, studied.",
+    "key_words": [
+      "European",
+      "Respiratory",
+      "Society"
+    ]
+  },
+  {
+    "acronym": "SIOPE",
+    "full_name": "European Society for Paediatric Oncology",
+    "hint": "Paediatric oncology. European society. Small patients.",
+    "key_words": null
+  },
+  {
+    "acronym": "ESC",
+    "full_name": "European Society of Cardiology",
+    "hint": "Cardiology. European. Society. Heartfelt.",
+    "key_words": [
+      "European",
+      "Society",
+      "Cardiology"
+    ]
+  },
+  {
+    "acronym": "ESNO",
+    "full_name": "European Specialist Nurses Organisation",
+    "hint": "Specialist nurses. European. Organisation.",
+    "key_words": [
+      "European",
+      "Specialist",
+      "Nurses",
+      "Organisation"
+    ]
+  },
+  {
+    "acronym": "EUROPSO",
+    "full_name": "European Umbrella Organisation for Psoriasis Movements",
+    "hint": "Psoriasis. European umbrella. Skin deep, policy-wide.",
+    "key_words": null
+  },
+  {
+    "acronym": "FESCA",
+    "full_name": "Federation of European Scleroderma Associations",
+    "hint": "Scleroderma. European federation. Hardened advocacy.",
+    "key_words": null
+  },
+  {
+    "acronym": "FE",
+    "full_name": "Fertility Europe",
+    "hint": "Fertility. European. Just the two letters.",
+    "key_words": [
+      "Fertility",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "GHA",
+    "full_name": "Global Health Advocates",
+    "hint": "Health advocates. Global. Advocating.",
+    "key_words": [
+      "Global",
+      "Health",
+      "Advocates"
+    ]
+  },
+  {
+    "acronym": "HCWH",
+    "full_name": "Health Care Without Harm Europe",
+    "hint": "Healthcare without the harm part. European.",
+    "key_words": [
+      "Health",
+      "Care",
+      "Without",
+      "Harm"
+    ]
+  },
+  {
+    "acronym": "IDF Europe",
+    "full_name": "International Diabetes Federation European Region",
+    "hint": "Diabetes. International federation. European region.",
+    "key_words": null
+  },
+  {
+    "acronym": "LUCE",
+    "full_name": "Lung Cancer Europe",
+    "hint": "Lung cancer. European. Light at the end.",
+    "key_words": null
+  },
+  {
+    "acronym": "MHE",
+    "full_name": "Mental Health Europe",
+    "hint": "Mental health. European. Also: what Brussels causes.",
+    "key_words": [
+      "Mental",
+      "Health",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "EGAN",
+    "full_name": "Patients Network for Medical Research and Health",
+    "hint": "Patients in medical research. European. Network.",
+    "key_words": null
+  },
+  {
+    "acronym": "PHA Europe",
+    "full_name": "Pulmonary Hypertension Association Europe",
+    "hint": "Pulmonary hypertension. European. Association.",
+    "key_words": null
+  },
+  {
+    "acronym": "SFP",
+    "full_name": "Smoke Free Partnership",
+    "hint": "Smoke. Free. Partnership. Three words.",
+    "key_words": [
+      "Smoke",
+      "Free",
+      "Partnership"
+    ]
+  },
+  {
+    "acronym": "SAFE",
+    "full_name": "Stroke Alliance for Europe",
+    "hint": "Stroke. Alliance. European. Fast acronym, fast condition.",
+    "key_words": [
+      "Stroke",
+      "Alliance",
+      "for",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "EMA",
+    "full_name": "Erasmus Mundus Association",
+    "hint": "Erasmus graduates, post-graduation. Association. Mutual.",
+    "key_words": [
+      "Erasmus",
+      "Mundus",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "ECCHR",
+    "full_name": "European Center for Constitutional and Human Rights",
+    "hint": "Constitutional law meets human rights. European centre.",
+    "key_words": [
+      "European",
+      "Center",
+      "Constitutional",
+      "Human",
+      "Rights"
+    ]
+  },
+  {
+    "acronym": "ECHR",
+    "full_name": "European Center for Human Rights",
+    "hint": "Human rights. European centre. Not the court.",
+    "key_words": [
+      "European",
+      "Center",
+      "Human",
+      "Rights"
+    ]
+  },
+  {
+    "acronym": "ENNHRI",
+    "full_name": "European Network of National Human Rights Institutions",
+    "hint": "National human rights institutions. European network.",
+    "key_words": [
+      "European",
+      "Network",
+      "National",
+      "Human",
+      "Rights",
+      "Institutions"
+    ]
+  },
+  {
+    "acronym": "ENS",
+    "full_name": "European Network on Statelessness",
+    "hint": "No state. European network. Stateless.",
+    "key_words": [
+      "European",
+      "Network",
+      "Statelessness"
+    ]
+  },
+  {
+    "acronym": "HRW Europe",
+    "full_name": "Human RIghts Watch - Europe",
+    "hint": "Watching human rights. From Europe. Reports monthly.",
+    "key_words": null
+  },
+  {
+    "acronym": "IRC",
+    "full_name": "International Rescue Committee - EU Office",
+    "hint": "Rescue. International. EU office. Still busy.",
+    "key_words": [
+      "International",
+      "Rescue",
+      "Committee"
+    ]
+  },
+  {
+    "acronym": "ADRA EU",
+    "full_name": "Adventist Development & Relief Agency - Europe",
+    "hint": "Adventist relief agency. Europe. Faith-based development.",
+    "key_words": null
+  },
+  {
+    "acronym": "cS",
+    "full_name": "Culture Solutions Europe",
+    "hint": "Culture solutions. European. Lowercase c, uppercase ambitions.",
+    "key_words": [
+      "Culture",
+      "Solutions"
+    ]
+  },
+  {
+    "acronym": "EFRJ",
+    "full_name": "European Forum for Restorative Justice",
+    "hint": "Restorative justice. European forum. Repairing harm.",
+    "key_words": [
+      "European",
+      "Forum",
+      "Restorative",
+      "Justice"
+    ]
+  },
+  {
+    "acronym": "EIN",
+    "full_name": "European Implementation Network",
+    "hint": "Implementation. European. Network. Making policy real.",
+    "key_words": [
+      "European",
+      "Implementation",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "CCC",
+    "full_name": "Clean Clothes Campaign",
+    "hint": "Clean clothes. Campaign. Not three random letters.",
+    "key_words": [
+      "Clean",
+      "Clothes",
+      "Campaign"
+    ]
+  },
+  {
+    "acronym": "EWLA",
+    "full_name": "European Women Lawyers Association",
+    "hint": "Women lawyers. European. Association. Lady Justice, organised.",
+    "key_words": [
+      "European",
+      "Women",
+      "Lawyers",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "CEO",
+    "full_name": "Corporate Europe Observatory",
+    "hint": "Not the boss. The observer. Corporate Europe.",
+    "key_words": [
+      "Corporate",
+      "Europe",
+      "Observatory"
+    ]
+  },
+  {
+    "acronym": "AER",
+    "full_name": "Assembly of European Regions",
+    "hint": "Regions. Assembly. European. Lots of them.",
+    "key_words": [
+      "Assembly",
+      "European",
+      "Regions"
+    ]
+  },
+  {
+    "acronym": "AEIDL",
+    "full_name": "Association Européenne pour l'Information sur le Développement Local",
+    "hint": "Local development information. European. French acronym.",
+    "key_words": null
+  },
+  {
+    "acronym": "EUCDN",
+    "full_name": "European Community Development Network",
+    "hint": "Community development. European. Network.",
+    "key_words": null
+  },
+  {
+    "acronym": "EDJN",
+    "full_name": "European Data Journalism Network",
+    "hint": "Data journalism. European. Network. Facts, verified.",
+    "key_words": [
+      "European",
+      "Data",
+      "Journalism",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "EFJ",
+    "full_name": "European Federation of Journalists",
+    "hint": "Journalists. European federation. Free press.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Journalists"
+    ]
+  },
+  {
+    "acronym": "GAMIAN-Europe",
+    "full_name": "Global Alliance of Mental Illness Advocacy Networks-Europe",
+    "hint": "Mental illness advocacy. Global alliance. European chapter.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECRE",
+    "full_name": "European Council on Refugees and Exiles",
+    "hint": "Refugees and exiles. European council for them.",
+    "key_words": [
+      "European",
+      "Council",
+      "Refugees",
+      "Exiles"
+    ]
+  },
+  {
+    "acronym": "PICUM",
+    "full_name": "Platform for International Cooperation on Undocumented Migrants",
+    "hint": "Undocumented migrants. Platform. International cooperation.",
+    "key_words": [
+      "Platform",
+      "International",
+      "Cooperation",
+      "Undocumented",
+      "Migrants"
+    ]
+  },
+  {
+    "acronym": "ALDE",
+    "full_name": "Alliance of Liberals and Democrats for Europe Party",
+    "hint": "Liberals and Democrats. European. Alliance. The market-friendly one.",
+    "key_words": [
+      "Alliance",
+      "Liberals",
+      "Democrats",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "PDE",
+    "full_name": "European Democratic Party",
+    "hint": "Democratic. European. Party. Not the biggest.",
+    "key_words": null
+  },
+  {
+    "acronym": "EGP",
+    "full_name": "European Green Party",
+    "hint": "The Greens. European. Party. Trees and trams.",
+    "key_words": [
+      "European",
+      "Green",
+      "Party"
+    ]
+  },
+  {
+    "acronym": "ELF",
+    "full_name": "European Liberal Forum",
+    "hint": "Liberal. European. Foundation. Think-tank edition.",
+    "key_words": [
+      "European",
+      "Liberal",
+      "Forum"
+    ]
+  },
+  {
+    "acronym": "EPP",
+    "full_name": "European People's Party",
+    "hint": "The biggest one. Centre-right. European. People's.",
+    "key_words": [
+      "European",
+      "People's",
+      "Party"
+    ]
+  },
+  {
+    "acronym": "FEPS",
+    "full_name": "Foundation for European Progressive Studies",
+    "hint": "Progressive studies. European. Foundation. Left-leaning think tank.",
+    "key_words": [
+      "Foundation",
+      "European",
+      "Progressive",
+      "Studies"
+    ]
+  },
+  {
+    "acronym": "GEF",
+    "full_name": "Green European Foundation",
+    "hint": "Green. European. Foundation. Thinky.",
+    "key_words": [
+      "Green",
+      "European",
+      "Foundation"
+    ]
+  },
+  {
+    "acronym": "IED",
+    "full_name": "Institute of European Democrats",
+    "hint": "European Democrats. Institute. Centre-right academic.",
+    "key_words": [
+      "Institute",
+      "European",
+      "Democrats"
+    ]
+  },
+  {
+    "acronym": "PES",
+    "full_name": "Party of European Socialists",
+    "hint": "Socialists. European. Party. Red roses.",
+    "key_words": [
+      "Party",
+      "European",
+      "Socialists"
+    ]
+  },
+  {
+    "acronym": "WMCES",
+    "full_name": "Wilfried Martens Centre for European Studies",
+    "hint": "Named after a Belgian prime minister. Centre for European studies.",
+    "key_words": [
+      "Wilfried",
+      "Martens",
+      "Centre",
+      "European",
+      "Studies"
+    ]
+  },
+  {
+    "acronym": "EMI",
+    "full_name": "European Movement International",
+    "hint": "Pro-European movement. Very old school. International.",
+    "key_words": [
+      "European",
+      "Movement",
+      "International"
+    ]
+  },
+  {
+    "acronym": "UEF",
+    "full_name": "Union of European Federalists",
+    "hint": "Federalists. Union of European ones. Dream of a United States of Europe.",
+    "key_words": [
+      "Union",
+      "European",
+      "Federalists"
+    ]
+  },
+  {
+    "acronym": "FVE",
+    "full_name": "Federation of Veterinarians of Europe",
+    "hint": "Veterinarians. Federation. European. Animal doctors, united.",
+    "key_words": [
+      "Federation",
+      "Veterinarians",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "WME",
+    "full_name": "WeMove Europe",
+    "hint": "Moves Europe. We.",
+    "key_words": null
+  },
+  {
+    "acronym": "ERCA",
+    "full_name": "European Rural Community Alliance",
+    "hint": "Rural communities. European. Alliance. Fields and villages.",
+    "key_words": [
+      "European",
+      "Rural",
+      "Community",
+      "Alliance"
+    ]
+  },
+  {
+    "acronym": "EGU",
+    "full_name": "European Geosciences Union",
+    "hint": "Geosciences. European. Union. Rocks, rivers, atmosphere.",
+    "key_words": [
+      "European",
+      "Geosciences",
+      "Union"
+    ]
+  },
+  {
+    "acronym": "EFCI",
+    "full_name": "EFCI - European Federation of Cleaning and Facility Services Industry",
+    "hint": "Cleaning services. European. Federation. Keeping Brussels tidy.",
+    "key_words": [
+      "EFCI",
+      "Federation",
+      "Cleaning",
+      "Industry"
+    ]
+  },
+  {
+    "acronym": "AIM",
+    "full_name": "Association international de la mutualite",
+    "hint": "Mutual aid. International. Association. Sharing risk.",
+    "key_words": [
+      "Association",
+      "international",
+      "mutualite"
+    ]
+  },
+  {
+    "acronym": "COFACE",
+    "full_name": "COFACE Families Europe",
+    "hint": "Families. European. Coalition. The domestic front.",
+    "key_words": null
+  },
+  {
+    "acronym": "EAPN",
+    "full_name": "European Anti Poverty Network",
+    "hint": "Anti-poverty. European. Network. Not done yet.",
+    "key_words": [
+      "European",
+      "Anti",
+      "Poverty",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "EUROCARERS",
+    "full_name": "European Association working for Carers",
+    "hint": "Carers. European. Association. The invisible workforce, part two.",
+    "key_words": null
+  },
+  {
+    "acronym": "CECOP",
+    "full_name": "European confederation of industrial and service cooperatives",
+    "hint": "Industrial cooperatives. European. Confederation. Worker-owned.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECDN",
+    "full_name": "European Consumer Debt Network",
+    "hint": "Consumer debt. European. Network. Someone borrowed too much.",
+    "key_words": [
+      "European",
+      "Consumer",
+      "Debt",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "EURAG",
+    "full_name": "European Federation of Older Persons",
+    "hint": "Older persons. European. Federation. Silver advocacy.",
+    "key_words": null
+  },
+  {
+    "acronym": "ENSIE",
+    "full_name": "European Network of Social Integration Enterprises",
+    "hint": "Social integration enterprises. European. Network. Work as inclusion.",
+    "key_words": [
+      "European",
+      "Network",
+      "Social",
+      "Integration",
+      "Enterprises"
+    ]
+  },
+  {
+    "acronym": "ESU",
+    "full_name": "European Senior Citizens Union",
+    "hint": "Senior citizens. European union of them. Not retired from advocacy.",
+    "key_words": [
+      "European",
+      "Senior",
+      "Union"
+    ]
+  },
+  {
+    "acronym": "ESO",
+    "full_name": "European Senior Organisation",
+    "hint": "Senior organisation. European. Organised. Grey power.",
+    "key_words": [
+      "European",
+      "Senior",
+      "Organisation"
+    ]
+  },
+  {
+    "acronym": "ESAN",
+    "full_name": "European Social Action Network",
+    "hint": "Social action. European. Network. Activism.",
+    "key_words": [
+      "European",
+      "Social",
+      "Action",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "ESIP",
+    "full_name": "European Social Insurance Platform",
+    "hint": "Social insurance. European. Platform. Safety net, pooled.",
+    "key_words": [
+      "European",
+      "Social",
+      "Insurance",
+      "Platform"
+    ]
+  },
+  {
+    "acronym": "ESN",
+    "full_name": "European Social Network",
+    "hint": "The reason your Erasmus semester got romantic.",
+    "key_words": [
+      "European",
+      "Social",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "ICSW",
+    "full_name": "International Council on Social Welfare Europe",
+    "hint": "Social welfare. International. Council. Global safety net.",
+    "key_words": [
+      "International",
+      "Council",
+      "Social",
+      "Welfare"
+    ]
+  },
+  {
+    "acronym": "IFSW",
+    "full_name": "International Federation of Social Workers Europe",
+    "hint": "Social workers. International. Federation. Overworked, undervalued.",
+    "key_words": [
+      "International",
+      "Federation",
+      "Social",
+      "Workers"
+    ]
+  },
+  {
+    "acronym": "IUT",
+    "full_name": "International Union of Tenants",
+    "hint": "Tenants. International. Union. Renting, organised.",
+    "key_words": [
+      "International",
+      "Union",
+      "Tenants"
+    ]
+  },
+  {
+    "acronym": "IPPF Europe",
+    "full_name": "IPPF European Network",
+    "hint": "Family planning. International. European. Network.",
+    "key_words": null
+  },
+  {
+    "acronym": "MMM",
+    "full_name": "Make Mothers Matter - European Delegation",
+    "hint": "Mothers. Made to matter. European delegation.",
+    "key_words": [
+      "Make",
+      "Mothers",
+      "Matter"
+    ]
+  },
+  {
+    "acronym": "VSE",
+    "full_name": "Victim Support Europe",
+    "hint": "Victims. Support. European. Standing with them.",
+    "key_words": [
+      "Victim",
+      "Support",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "FEANTSA",
+    "full_name": "European Federation of National Organisations Working with the Homeless",
+    "hint": "Homeless people. European federation. National organisations. Working.",
+    "key_words": null
+  },
+  {
+    "acronym": "EN",
+    "full_name": "Euclid Network",
+    "hint": "Civil society capacity. European. Network. Two letters.",
+    "key_words": [
+      "Euclid",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "SEE",
+    "full_name": "Social Economy Europe",
+    "hint": "Social economy. European. Cooperatives, mutuals, associations.",
+    "key_words": [
+      "Social",
+      "Economy",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "RCEU",
+    "full_name": "Red Cross EU Office",
+    "hint": "Red Cross. EU. Office. First aid, scaled up.",
+    "key_words": null
+  },
+  {
+    "acronym": "FTAO",
+    "full_name": "Fair Trade Advocacy Office",
+    "hint": "Fair trade. Advocacy. European office. Bananas may be involved.",
+    "key_words": [
+      "Fair",
+      "Trade",
+      "Advocacy",
+      "Office"
+    ]
+  },
+  {
+    "acronym": "EAEA",
+    "full_name": "European Arts and Entertainment Alliance",
+    "hint": "Arts and entertainment. European. Alliance. Showbusiness.",
+    "key_words": [
+      "European",
+      "Arts",
+      "Entertainment",
+      "Alliance"
+    ]
+  },
+  {
+    "acronym": "CESI",
+    "full_name": "European Confederation of Independent Trade Unions",
+    "hint": "Independent unions. European confederation. Not ETUC.",
+    "key_words": null
+  },
+  {
+    "acronym": "EUROCOP",
+    "full_name": "European Confederation of Police",
+    "hint": "Police. European. Confederation. Badges across borders.",
+    "key_words": null
+  },
+  {
+    "acronym": "EFBWW",
+    "full_name": "European Federation of Building and Woodworkers",
+    "hint": "Builders and woodworkers. European. Federation. Hard hats required.",
+    "key_words": null
+  },
+  {
+    "acronym": "EFFAT",
+    "full_name": "European Federation of Food, Agriculture and Tourism Trade Unions",
+    "hint": "Food, farm, and tourism workers. European. Federation. From field to fork.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Food,",
+      "Agriculture",
+      "Tourism"
+    ]
+  },
+  {
+    "acronym": "EPSU",
+    "full_name": "European Federation of Public Service Unions",
+    "hint": "Public service workers. European. Federation. Many members.",
+    "key_words": [
+      "European",
+      "Public",
+      "Service",
+      "Unions"
+    ]
+  },
+  {
+    "acronym": "HOSPEEM",
+    "full_name": "European Hospital and Healthcare Employers' Association",
+    "hint": "Hospital employers. European. Association. Manages the managers.",
+    "key_words": null
+  },
+  {
+    "acronym": "UNI Europe",
+    "full_name": "European Services Workers Union",
+    "hint": "Service workers. European. One organisation.",
+    "key_words": null
+  },
+  {
+    "acronym": "ETUCE",
+    "full_name": "European Trade Union Committee for Education",
+    "hint": "Teachers. Trade union. European committee. Marking time.",
+    "key_words": [
+      "European",
+      "Trade",
+      "Union",
+      "Committee",
+      "Education"
+    ]
+  },
+  {
+    "acronym": "ETUC",
+    "full_name": "European Trade Union Confederation",
+    "hint": "45 million workers. One voice. Confederation. European.",
+    "key_words": [
+      "European",
+      "Trade",
+      "Union",
+      "Confederation"
+    ]
+  },
+  {
+    "acronym": "ETF",
+    "full_name": "European Transport Workers’ Federation",
+    "hint": "Transport workers. European. Federation. Keeps things moving.",
+    "key_words": [
+      "European",
+      "Transport",
+      "Federation"
+    ]
+  },
+  {
+    "acronym": "SGI Europe",
+    "full_name": "SGI Europe (Services of General Interest)",
+    "hint": "Services of general interest. European. The public stuff.",
+    "key_words": null
+  },
+  {
+    "acronym": "SSE",
+    "full_name": "Social Services Europe",
+    "hint": "Social services. European. Two letters each.",
+    "key_words": [
+      "Social",
+      "Services",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "FESE",
+    "full_name": "Federation of European Social Employers",
+    "hint": "Social employers. European. Federation. The other side of EPSU.",
+    "key_words": [
+      "Federation",
+      "European",
+      "Social",
+      "Employers"
+    ]
+  },
+  {
+    "acronym": "EASE",
+    "full_name": "European Association of Sport Employers",
+    "hint": "Sport employers. European. Association. Both words matter.",
+    "key_words": [
+      "European",
+      "Association",
+      "Sport",
+      "Employers"
+    ]
+  },
+  {
+    "acronym": "ACES",
+    "full_name": "European Capitals and Cities Sport Federation",
+    "hint": "Capitals and cities sport. European. Federation.",
+    "key_words": null
+  },
+  {
+    "acronym": "EFCS",
+    "full_name": "European Federation for Company Sport",
+    "hint": "Company sport. European federation. Lunchtime squash, organised.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Company",
+      "Sport"
+    ]
+  },
+  {
+    "acronym": "EFDN",
+    "full_name": "European Football Development Network",
+    "hint": "Football development. European. Network. Not FIFA.",
+    "key_words": [
+      "European",
+      "Football",
+      "Development",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "EMCA",
+    "full_name": "European Multisport Club Association",
+    "hint": "Multisport clubs. European. Association. Jack of all sports.",
+    "key_words": [
+      "European",
+      "Multisport",
+      "Club",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "ENAS",
+    "full_name": "European Network of Academic Sport Services",
+    "hint": "Academic sport services. European. Network. Campus athletics.",
+    "key_words": [
+      "European",
+      "Network",
+      "Academic",
+      "Sport"
+    ]
+  },
+  {
+    "acronym": "ENOS",
+    "full_name": "European Network of Outdoor Sports",
+    "hint": "Outdoor sports. European. Network. Fresh air advocacy.",
+    "key_words": [
+      "European",
+      "Network",
+      "of",
+      "Sports"
+    ]
+  },
+  {
+    "acronym": "ENSE",
+    "full_name": "European Network of Sport Education",
+    "hint": "Sport education. European. Network. Teaching to move.",
+    "key_words": [
+      "European",
+      "Network",
+      "Sport",
+      "Education"
+    ]
+  },
+  {
+    "acronym": "ENGSO",
+    "full_name": "European Non Governmental Sport Organisations",
+    "hint": "Non-governmental sport. European. Organisation. Many sports.",
+    "key_words": [
+      "European",
+      "Non",
+      "Governmental",
+      "Sport",
+      "Organisations"
+    ]
+  },
+  {
+    "acronym": "EOSE",
+    "full_name": "European Observatoire of Sport and Employment",
+    "hint": "Sport and employment. European. Observatory. Watching athletes work.",
+    "key_words": [
+      "European",
+      "Observatoire",
+      "Sport",
+      "Employment"
+    ]
+  },
+  {
+    "acronym": "EOC",
+    "full_name": "European Olympic Committees",
+    "hint": "Olympics. European. Committee. Rings and all.",
+    "key_words": [
+      "European",
+      "Olympic",
+      "Committees"
+    ]
+  },
+  {
+    "acronym": "EPC",
+    "full_name": "European Paralympic Committee",
+    "hint": "Paralympics. European. Committee. More inspiring than the above.",
+    "key_words": [
+      "European",
+      "Paralympic",
+      "Committee"
+    ]
+  },
+  {
+    "acronym": "EPSI",
+    "full_name": "European Platform For Sport Innovation",
+    "hint": "Sport innovation. European. Platform. Disrupting the pitch.",
+    "key_words": [
+      "European",
+      "Platform",
+      "Sport",
+      "Innovation"
+    ]
+  },
+  {
+    "acronym": "EUMA",
+    "full_name": "European Union of Mountaineering Associations",
+    "hint": "Mountaineering. European. Union. Very high-minded.",
+    "key_words": [
+      "European",
+      "Union",
+      "Mountaineering",
+      "Associations"
+    ]
+  },
+  {
+    "acronym": "EUSA",
+    "full_name": "European University Sport Association",
+    "hint": "University sport. European. Association. Academic athletics.",
+    "key_words": [
+      "European",
+      "University",
+      "Sport",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "FSE",
+    "full_name": "Federation Speleologique Europeenne",
+    "hint": "Speleology. European. Federation. Down in the caves.",
+    "key_words": [
+      "Federation",
+      "Speleologique",
+      "Europeenne"
+    ]
+  },
+  {
+    "acronym": "ISF",
+    "full_name": "International School Sport Federation",
+    "hint": "School sport. International federation. PE, global.",
+    "key_words": [
+      "International",
+      "School",
+      "Federation"
+    ]
+  },
+  {
+    "acronym": "ISCA",
+    "full_name": "International Sport and Culture Association",
+    "hint": "Sport and culture. International. Association. Both.",
+    "key_words": [
+      "International",
+      "Sport",
+      "Culture",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "S&C",
+    "full_name": "Sport and Citizenship",
+    "hint": "Sport and citizenship. Two concepts with an ampersand.",
+    "key_words": [
+      "Sport",
+      "Citizenship"
+    ]
+  },
+  {
+    "acronym": "ICSS",
+    "full_name": "The International Centre for Sport Security",
+    "hint": "Sport security. International. Centre. Corruption, monitored.",
+    "key_words": [
+      "International",
+      "Centre",
+      "Sport",
+      "Security"
+    ]
+  },
+  {
+    "acronym": "TAFISA",
+    "full_name": "Trim and Fitness International Sport for All Association",
+    "hint": "Fitness for all. International. Sport. Trim.",
+    "key_words": [
+      "Trim",
+      "and",
+      "Fitness",
+      "International",
+      "Sport",
+      "All"
+    ]
+  },
+  {
+    "acronym": "UEC",
+    "full_name": "Union of European Clubs",
+    "hint": "Cycling clubs. European. Union. Many gears.",
+    "key_words": [
+      "Union",
+      "European",
+      "Clubs"
+    ]
+  },
+  {
+    "acronym": "ADYFE",
+    "full_name": "African Diaspora Youth Forum in Europe",
+    "hint": "African diaspora. European youth. Forum.",
+    "key_words": [
+      "African",
+      "Diaspora",
+      "Youth",
+      "Forum",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "AIESEC",
+    "full_name": "Association internationale des étudiants en sciences économiques et commerciales",
+    "hint": "Business students. International. Very French acronym. Very ambitious.",
+    "key_words": [
+      "Association",
+      "internationale",
+      "en",
+      "sciences",
+      "et",
+      "commerciales"
+    ]
+  },
+  {
+    "acronym": "ATD",
+    "full_name": "ATD Fourth World",
+    "hint": "Fourth world poverty. Since the 1950s. Still at it.",
+    "key_words": null
+  },
+  {
+    "acronym": "BETA",
+    "full_name": "BETA Europe",
+    "hint": "Beta version of European engagement. Student movement.",
+    "key_words": null
+  },
+  {
+    "acronym": "BEST",
+    "full_name": "Board of European Students of Technology",
+    "hint": "Engineering students on retreats. Board of them. European.",
+    "key_words": [
+      "Board",
+      "European",
+      "Students",
+      "Technology"
+    ]
+  },
+  {
+    "acronym": "CISV",
+    "full_name": "Children's International Summer Villages",
+    "hint": "Summers. Villages. International. Peace through children.",
+    "key_words": [
+      "Children's",
+      "International",
+      "Summer",
+      "Villages"
+    ]
+  },
+  {
+    "acronym": "DEMYC",
+    "full_name": "Democrat Youth Community of Europe",
+    "hint": "Democrat youth. Community. European. Centre-right.",
+    "key_words": null
+  },
+  {
+    "acronym": "DBYN",
+    "full_name": "Don Bosco Youth - Net",
+    "hint": "Don Bosco's youth. Net.",
+    "key_words": [
+      "Don",
+      "Bosco",
+      "Youth",
+      "Net"
+    ]
+  },
+  {
+    "acronym": "EYCE",
+    "full_name": "Ecumenical Youth Council in Europe",
+    "hint": "Ecumenical youth. Council. European. Praying and conferencing.",
+    "key_words": [
+      "Ecumenical",
+      "Youth",
+      "Council",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "ESN",
+    "full_name": "Erasmus Student Network",
+    "hint": "The reason your Erasmus semester got romantic.",
+    "key_words": [
+      "Erasmus",
+      "Student",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "EYMH",
+    "full_name": "Euro Youth Mental Health",
+    "hint": "Young people's mental health. European. Increasingly relevant.",
+    "key_words": [
+      "Euro",
+      "Youth",
+      "Mental",
+      "Health"
+    ]
+  },
+  {
+    "acronym": "YMCA Europe",
+    "full_name": "European Alliance of Young Men's Christian Association",
+    "hint": "Young men's. Christian. Association. European. Triangles.",
+    "key_words": null
+  },
+  {
+    "acronym": "EBCO",
+    "full_name": "European Bureau for Conscientious Objection",
+    "hint": "Conscientious objection. European bureau. No uniform.",
+    "key_words": [
+      "European",
+      "Bureau",
+      "Conscientious",
+      "Objection"
+    ]
+  },
+  {
+    "acronym": "CESI Youth",
+    "full_name": "European Confederation of Independent Trade Unions Youth",
+    "hint": "Independent trade union youth. European. Young and organised.",
+    "key_words": null
+  },
+  {
+    "acronym": "ECYC",
+    "full_name": "European Confederation of Youth Clubs",
+    "hint": "Youth clubs. European confederation. Many club cards.",
+    "key_words": [
+      "European",
+      "Confederation",
+      "Youth",
+      "Clubs"
+    ]
+  },
+  {
+    "acronym": "CEJA",
+    "full_name": "European Council of Young Farmers",
+    "hint": "Young farmers. European council. Tractors and policy.",
+    "key_words": null
+  },
+  {
+    "acronym": "EDS",
+    "full_name": "European Democrat Students",
+    "hint": "Democrat students. European. Centre-right networking.",
+    "key_words": [
+      "European",
+      "Democrat",
+      "Students"
+    ]
+  },
+  {
+    "acronym": "EEE-YFU",
+    "full_name": "European Education Exchanges - Youth for Understanding",
+    "hint": "Youth exchanges. European. Understanding sought.",
+    "key_words": [
+      "European",
+      "Education",
+      "Exchanges",
+      "Youth",
+      "for",
+      "Understanding"
+    ]
+  },
+  {
+    "acronym": "EFIL",
+    "full_name": "European Federation for Intercultural Learning",
+    "hint": "Intercultural learning. European federation. Goes both ways.",
+    "key_words": [
+      "European",
+      "Federation",
+      "Intercultural",
+      "Learning"
+    ]
+  },
+  {
+    "acronym": "EFAy",
+    "full_name": "European Free Alliance Youth",
+    "hint": "Free alliance. Youth. European. Regionalist.",
+    "key_words": [
+      "European",
+      "Free",
+      "Alliance",
+      "Youth"
+    ]
+  },
+  {
+    "acronym": "EGEA",
+    "full_name": "European Geography Association for students and young geographers",
+    "hint": "Geography students. European. Association. Maps and more.",
+    "key_words": null
+  },
+  {
+    "acronym": "ELSA",
+    "full_name": "European Law Students Association",
+    "hint": "Law students. European. Also a Disney queen.",
+    "key_words": [
+      "European",
+      "Law",
+      "Students",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "LYMEC",
+    "full_name": "European Liberal Youth",
+    "hint": "Liberal youth. European. Market-minded.",
+    "key_words": null
+  },
+  {
+    "acronym": "ENGSO Youth",
+    "full_name": "European Non-Governmental Sports Organisations Youth",
+    "hint": "Non-governmental sport organisations. Youth. European.",
+    "key_words": null
+  },
+  {
+    "acronym": "AEGEE",
+    "full_name": "European Students' Forum",
+    "hint": "The largest student network most students have never heard of.",
+    "key_words": null
+  },
+  {
+    "acronym": "ESU",
+    "full_name": "European Students' Union",
+    "hint": "Senior citizens. European union of them. Not retired from advocacy.",
+    "key_words": [
+      "European",
+      "Students'",
+      "Union"
+    ]
+  },
+  {
+    "acronym": "ETUC Youth",
+    "full_name": "European Trade Union Confederation - Youth",
+    "hint": "Trade union youth. European. Future negotiators.",
+    "key_words": null
+  },
+  {
+    "acronym": "EUJS",
+    "full_name": "European Union of Jewish Students",
+    "hint": "Jewish students. European union. Tikkun Olam, Brussels edition.",
+    "key_words": [
+      "European",
+      "Union",
+      "Jewish",
+      "Students"
+    ]
+  },
+  {
+    "acronym": "EUDY",
+    "full_name": "European Union of the Deaf Youth",
+    "hint": "Deaf youth. European. Union. Signing in solidarity.",
+    "key_words": [
+      "European",
+      "Union",
+      "Deaf",
+      "Youth"
+    ]
+  },
+  {
+    "acronym": "EWCA",
+    "full_name": "European Young Women's Christian Association",
+    "hint": "Young women's Christian association. European.",
+    "key_words": [
+      "European",
+      "Women's",
+      "Christian",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "EYCA",
+    "full_name": "European Youth Card Association",
+    "hint": "Youth card. European association. Discounts, organised.",
+    "key_words": [
+      "European",
+      "Youth",
+      "Card",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "YFJ",
+    "full_name": "European Youth Forum",
+    "hint": "Where the next generation goes to feel heard. Brussels.",
+    "key_words": null
+  },
+  {
+    "acronym": "ERYICA",
+    "full_name": "European Youth Information and Counselling Agency",
+    "hint": "Youth information and counselling. European. Agency.",
+    "key_words": null
+  },
+  {
+    "acronym": "EYP",
+    "full_name": "European Youth Parliament",
+    "hint": "Model MEPs. Without the expenses.",
+    "key_words": [
+      "European",
+      "Youth",
+      "Parliament"
+    ]
+  },
+  {
+    "acronym": "EYP",
+    "full_name": "European Youth Press",
+    "hint": "Model MEPs. Without the expenses.",
+    "key_words": [
+      "European",
+      "Youth",
+      "Press"
+    ]
+  },
+  {
+    "acronym": "FYEG",
+    "full_name": "Federation of Young European Greens",
+    "hint": "Young Greens. Federation. Sprouts.",
+    "key_words": [
+      "Federation",
+      "Young",
+      "European",
+      "Greens"
+    ]
+  },
+  {
+    "acronym": "GCE",
+    "full_name": "Generation Climate Europe",
+    "hint": "A generation. Climate. European. Worried.",
+    "key_words": [
+      "Generation",
+      "Climate",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "ICYCW",
+    "full_name": "International Coordination of Young Christian Workers",
+    "hint": "Young Christian workers. International coordination.",
+    "key_words": [
+      "International",
+      "Coordination",
+      "Young",
+      "Christian",
+      "Workers"
+    ]
+  },
+  {
+    "acronym": "IDEA",
+    "full_name": "International Debate Education Association",
+    "hint": "Debate education. International. Where arguments are assets.",
+    "key_words": [
+      "International",
+      "Debate",
+      "Education",
+      "Association"
+    ]
+  },
+  {
+    "acronym": "IFM-SEI",
+    "full_name": "International Falcon Movement - Socialist Education International",
+    "hint": "Young socialists with a bird mascot. The falcon.",
+    "key_words": [
+      "International",
+      "Falcon",
+      "Movement",
+      "Socialist",
+      "Education",
+      "International"
+    ]
+  },
+  {
+    "acronym": "IFLRY",
+    "full_name": "International Federalist of Liberal Youth",
+    "hint": "Liberal federalist youth. International. Very federalist.",
+    "key_words": null
+  },
+  {
+    "acronym": "FIMCAP",
+    "full_name": "International Federation of Catholic Parochial Youth Movement",
+    "hint": "Catholic parochial youth. International federation. Parish-based.",
+    "key_words": null
+  },
+  {
+    "acronym": "IFHOHYP",
+    "full_name": "International Federation of Hard of Hearing Young People",
+    "hint": "Hard of hearing. Young people. International federation.",
+    "key_words": [
+      "International",
+      "Federation",
+      "Hard",
+      "of",
+      "Hearing",
+      "Young",
+      "People"
+    ]
+  },
+  {
+    "acronym": "IFMSA",
+    "full_name": "International Federation of Medical Students' Associations",
+    "hint": "Medical students. International federation. Future doctors.",
+    "key_words": [
+      "International",
+      "Federation",
+      "Medical",
+      "Students'",
+      "Associations"
+    ]
+  },
+  {
+    "acronym": "FICEMEA",
+    "full_name": "International Federation of Training Centers for the Promotion of Progressive education",
+    "hint": "Progressive education training centres. International federation.",
+    "key_words": null
+  },
+  {
+    "acronym": "IGLYO",
+    "full_name": "International Lesbian, Gay, Bisexual, Transgender, Queer Youth and Student Organisation",
+    "hint": "LGBTQ youth and students. International. Queer and organised.",
+    "key_words": null
+  },
+  {
+    "acronym": "MIJARC Europe",
+    "full_name": "International Movement of Catholic Agricultural and Rural Youth",
+    "hint": "Catholic agricultural and rural youth. International movement.",
+    "key_words": null
+  },
+  {
+    "acronym": "IUSY",
+    "full_name": "International Union of Socialist Youth",
+    "hint": "Socialist youth. International union. Red, young, global.",
+    "key_words": [
+      "International",
+      "Union",
+      "Socialist",
+      "Youth"
+    ]
+  },
+  {
+    "acronym": "JECI-MIEC",
+    "full_name": "International Young Catholic Students - International Movement of Catholic Students",
+    "hint": "Young Catholic students. International. Bilingual acronym.",
+    "key_words": null
+  },
+  {
+    "acronym": "IYNF",
+    "full_name": "International Young Naturefriends",
+    "hint": "Young naturefriends. International. Outdoor.",
+    "key_words": null
+  },
+  {
+    "acronym": "JMI",
+    "full_name": "Jeunesses Musicales International",
+    "hint": "Youth. Music. International. Named in French.",
+    "key_words": [
+      "Jeunesses",
+      "Musicales",
+      "International"
+    ]
+  },
+  {
+    "acronym": "JCI Europe",
+    "full_name": "Junior Chamber International Europe",
+    "hint": "Junior chamber. International. European. Young leaders.",
+    "key_words": null
+  },
+  {
+    "acronym": "JE",
+    "full_name": "Junior Enterprises Europe",
+    "hint": "Junior enterprises. European. Two letters, much ambition.",
+    "key_words": [
+      "Junior",
+      "Enterprises"
+    ]
+  },
+  {
+    "acronym": "OBESSU",
+    "full_name": "Organising Bureau of European School Student Unions",
+    "hint": "School student unions. European. Organising bureau. The pupils are organised.",
+    "key_words": [
+      "Organising",
+      "Bureau",
+      "European",
+      "School",
+      "Student",
+      "Unions"
+    ]
+  },
+  {
+    "acronym": "RYE",
+    "full_name": "Rural Youth Europe",
+    "hint": "Rural youth. European. Not the grain.",
+    "key_words": [
+      "Rural",
+      "Youth",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "SCI",
+    "full_name": "The Association of Service Civil International",
+    "hint": "Service civil. International. Association. Voluntary service.",
+    "key_words": [
+      "Service",
+      "Civil",
+      "International"
+    ]
+  },
+  {
+    "acronym": "IAF",
+    "full_name": "The Duke of Edinburgh's International Aware Foundation",
+    "hint": "Named after a duke. International. Award.",
+    "key_words": [
+      "International",
+      "Aware",
+      "Foundation"
+    ]
+  },
+  {
+    "acronym": "WAGGGS",
+    "full_name": "World Association of Girl Guides and Girl Scouts",
+    "hint": "Girl guides and scouts. World association. Trefoil badge.",
+    "key_words": [
+      "World",
+      "Association",
+      "Girl",
+      "Guides",
+      "Girl",
+      "Scouts"
+    ]
+  },
+  {
+    "acronym": "TEJO",
+    "full_name": "World Esperanto Youth Organisation",
+    "hint": "Esperanto speakers. Young. World organisation.",
+    "key_words": null
+  },
+  {
+    "acronym": "WOSM",
+    "full_name": "World Organisation of the Scout Movement",
+    "hint": "Scouts. World organisation. Be prepared.",
+    "key_words": [
+      "World",
+      "Organisation",
+      "Scout",
+      "Movement"
+    ]
+  },
+  {
+    "acronym": "YDE",
+    "full_name": "Young Democrats for Europe",
+    "hint": "Young Democrats. European. Centre-left.",
+    "key_words": [
+      "Young",
+      "Democrats",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "JEF Europe",
+    "full_name": "Young European Federalists",
+    "hint": "Very enthusiastic about the EU. Very young. Federalists.",
+    "key_words": null
+  },
+  {
+    "acronym": "YES",
+    "full_name": "Young European Socialists",
+    "hint": "Young European Socialists. Three letters.",
+    "key_words": [
+      "Young",
+      "European",
+      "Socialists"
+    ]
+  },
+  {
+    "acronym": "YEE",
+    "full_name": "Youth and Environment Europe",
+    "hint": "Youth and environment. European. Young and worried.",
+    "key_words": [
+      "Youth",
+      "Environment",
+      "Europe"
+    ]
+  },
+  {
+    "acronym": "Y.E.S FORUM",
+    "full_name": "Youth and European Social Work",
+    "hint": "Youth. European social work. Forum. Punctuated.",
+    "key_words": null
+  },
+  {
+    "acronym": "YEN",
+    "full_name": "Youth Express Network",
+    "hint": "Youth express. Network. Moving.",
+    "key_words": [
+      "Youth",
+      "Express",
+      "Network"
+    ]
+  },
+  {
+    "acronym": "YEU",
+    "full_name": "Youth for Exchange and Understanding",
+    "hint": "Youth for exchange and understanding. Three letters.",
+    "key_words": [
+      "Youth",
+      "Exchange",
+      "Understanding"
+    ]
+  },
+  {
+    "acronym": "YEN",
+    "full_name": "Youth of European Nationalities",
+    "hint": "Youth express. Network. Moving.",
+    "key_words": [
+      "Youth",
+      "European",
+      "Nationalities"
+    ]
+  },
+  {
+    "acronym": "YEPP",
+    "full_name": "Youth of the European Peoples Party",
+    "hint": "Youth of the European People's Party. Conservative.",
+    "key_words": [
+      "Youth",
+      "European",
+      "Peoples",
+      "Party"
+    ]
+  },
+  {
+    "acronym": "EYP",
+    "full_name": "European Youth Parliament",
+    "hint": "Model MEPs. Without the expenses.",
+    "key_words": [
+      "European",
+      "Youth",
+      "Parliament"
+    ]
+  }
+];
+
+// ═══════════════════════════════════════════════════════════════
+//  WORD BANK — built from all entry names at startup
+//  used to generate per-slot decoy tiles
+// ═══════════════════════════════════════════════════════════════
+const WORD_BANK = {};
+EU_DATA.forEach(e => {
+  e.full_name.split(' ').forEach(w => {
+    const clean = w.replace(/[^a-zA-Z'-]/g, '');
+    if (clean.length < 2) return;
+    const letter = clean[0].toUpperCase();
+    if (!WORD_BANK[letter]) WORD_BANK[letter] = new Set();
+    WORD_BANK[letter].add(w.replace(/,$/, '')); // strip trailing commas
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+//  QUIZ CONFIG
+// ═══════════════════════════════════════════════════════════════
+const NUM_QUESTIONS = 10;
+const TIMER_SECONDS = 30;
+const HINT_SECONDS  = 10;
+const BASE_PTS      = 10;
+const MAX_BONUS     = 5;
+const BONUS_CUTOFF  = 25;
+
+// ═══════════════════════════════════════════════════════════════
+//  GAME STATE
+// ═══════════════════════════════════════════════════════════════
+let hardMode     = false;
+let playerName   = '';
+let questions    = [];
+let currentQ     = 0;
+let totalScore   = 0;
+let baseScore    = 0;
+let bonusScore   = 0;
+let correctCount = 0;
+let userAnswers  = [];
+let timerInterval = null;
+let questionStart = 0;
+
+// Tile game state
+let tileSlots    = [];   // word placed in each slot (null if empty)
+let tilePool     = [];   // remaining tiles in pool
+let tileSelected = null; // index in tilePool of currently selected tile
+
+// ═══════════════════════════════════════════════════════════════
+//  UTILS
+// ═══════════════════════════════════════════════════════════════
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// Levenshtein fuzzy match (hard mode only)
+function levenshtein(a, b) {
+  const m = a.length, n = b.length;
+  const dp = Array.from({length: n+1}, (_, i) => i);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0]; dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const tmp = dp[j];
+      dp[j] = a[i-1] === b[j-1] ? prev : 1 + Math.min(prev, dp[j], dp[j-1]);
+      prev = tmp;
+    }
+  }
+  return dp[n];
+}
+function matchQuality(answer, correct) {
+  const a = answer.toLowerCase().replace(/[^a-z0-9 ]/g,'').trim();
+  const c = correct.toLowerCase().replace(/[^a-z0-9 ]/g,'').trim();
+  if (a === c) return 'exact';
+  const sim = 1 - levenshtein(a, c) / Math.max(a.length, c.length, 1);
+  return sim >= 0.82 ? 'close' : 'wrong';
+}
+
+function calcBonus(elapsed) {
+  if (elapsed >= BONUS_CUTOFF) return 0;
+  return Math.round(MAX_BONUS * (1 - elapsed / BONUS_CUTOFF));
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  TILE GAME — word bank & decoy generation
+// ═══════════════════════════════════════════════════════════════
+function generateTilePool(keyWords) {
+  const correct = new Set(keyWords.map(w => w.toLowerCase()));
+  const maxDecoys = keyWords.length <= 4 ? 2 : 1;
+  const allTiles = [...keyWords];
+
+  keyWords.forEach(word => {
+    const letter = word.replace(/[^a-zA-Z]/,'')[0]?.toUpperCase();
+    if (!letter) return;
+    const pool = [...(WORD_BANK[letter] || [])]
+      .filter(w => !correct.has(w.toLowerCase()))
+      .filter(w => w.length > 1);
+    const decoys = shuffle(pool).slice(0, maxDecoys);
+    allTiles.push(...decoys);
+  });
+
+  return shuffle(allTiles);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  TILE GAME — rendering
+// ═══════════════════════════════════════════════════════════════
+function renderTileGame(q) {
+  const keyWords = q.key_words;
+  const letters  = q.acronym.replace(/[^a-zA-Z]/g, '').split('');
+
+  tileSlots    = new Array(keyWords.length).fill(null);
+  tilePool     = generateTilePool(keyWords);
+  tileSelected = null;
+
+  // Slots
+  const slotsHtml = letters.map((letter, i) => `
+    <div class="slot" id="slot-${i}" data-idx="${i}" onclick="handleSlotClick(${i})">
+      <div class="slot-letter">${escapeHtml(letter.toUpperCase())}</div>
+      <div class="slot-drop" id="slot-drop-${i}">—</div>
+    </div>`).join('');
+  document.getElementById('slots-row').innerHTML = slotsHtml;
+
+  renderTilePool();
+  updateSubmitTiles();
+}
+
+function renderTilePool() {
+  const pool = document.getElementById('tiles-pool');
+  if (tilePool.length === 0) {
+    pool.innerHTML = '<span style="color:var(--muted);font-size:0.85rem">All tiles placed!</span>';
+    return;
+  }
+  pool.innerHTML = tilePool.map((word, i) => {
+    const sel = tileSelected === i ? ' selected' : '';
+    return `<div class="word-tile${sel}" data-idx="${i}" onclick="handleTileClick(${i})">${escapeHtml(word)}</div>`;
+  }).join('');
+}
+
+function updateSlotDisplay(slotIdx) {
+  const slotEl  = document.getElementById(`slot-${slotIdx}`);
+  const dropEl  = document.getElementById(`slot-drop-${slotIdx}`);
+  const word    = tileSlots[slotIdx];
+  if (word) {
+    dropEl.textContent = word;
+    slotEl.classList.add('filled');
+  } else {
+    dropEl.textContent = '—';
+    slotEl.classList.remove('filled', 'correct', 'wrong');
+  }
+}
+
+function updateSubmitTiles() {
+  const allFilled = tileSlots.every(w => w !== null);
+  document.getElementById('submit-tiles').disabled = !allFilled;
+  // Pulse the next empty slot if a tile is selected
+  document.querySelectorAll('.slot').forEach(el => el.classList.remove('ready-to-fill'));
+  if (tileSelected !== null) {
+    const nextEmpty = tileSlots.findIndex(w => w === null);
+    if (nextEmpty !== -1) document.getElementById(`slot-${nextEmpty}`).classList.add('ready-to-fill');
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  TILE GAME — interaction
+// ═══════════════════════════════════════════════════════════════
+function handleTileClick(poolIdx) {
+  if (tileSelected === poolIdx) {
+    tileSelected = null;
+  } else {
+    tileSelected = poolIdx;
+    // If there's exactly one empty slot, auto-place
+    const emptied = tileSlots.map((w, i) => w === null ? i : -1).filter(i => i !== -1);
+    if (emptied.length === 1) {
+      placeInSlot(emptied[0]);
+      return;
+    }
+  }
+  renderTilePool();
+  updateSubmitTiles();
+}
+
+function handleSlotClick(slotIdx) {
+  const currentWord = tileSlots[slotIdx];
+  if (currentWord !== null) {
+    // Return tile to pool
+    tilePool.push(currentWord);
+    tileSlots[slotIdx] = null;
+    tileSelected = null;
+    updateSlotDisplay(slotIdx);
+    renderTilePool();
+    updateSubmitTiles();
+  } else if (tileSelected !== null) {
+    placeInSlot(slotIdx);
+  }
+}
+
+function placeInSlot(slotIdx) {
+  if (tileSelected === null || tileSlots[slotIdx] !== null) return;
+  const word = tilePool[tileSelected];
+  tileSlots[slotIdx] = word;
+  tilePool.splice(tileSelected, 1);
+  tileSelected = null;
+  updateSlotDisplay(slotIdx);
+  renderTilePool();
+  updateSubmitTiles();
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  TILE GAME — submit
+// ═══════════════════════════════════════════════════════════════
+function submitTileAnswer() {
+  stopTimer();
+  const elapsed  = (Date.now() - questionStart) / 1000;
+  const q        = questions[currentQ];
+  const keyWords = q.key_words;
+  const correct  = tileSlots.every((w, i) => w && w.toLowerCase() === keyWords[i].toLowerCase());
+  const bonus    = correct ? calcBonus(elapsed) : 0;
+  const pts      = correct ? BASE_PTS + bonus : 0;
+
+  // Show per-slot result colours briefly
+  tileSlots.forEach((w, i) => {
+    const el = document.getElementById(`slot-${i}`);
+    if (!el) return;
+    el.classList.remove('filled', 'ready-to-fill');
+    el.classList.add(w && w.toLowerCase() === keyWords[i].toLowerCase() ? 'correct' : 'wrong');
+  });
+
+  if (correct) {
+    correctCount++;
+    baseScore  += BASE_PTS;
+    bonusScore += bonus;
+    totalScore += pts;
+    const bMsg = bonus > 0 ? ` +${bonus} speed bonus` : '';
+    showFeedback('correct', `✅ Correct! +${BASE_PTS} pts${bMsg}`);
+  } else {
+    // Show what was right
+    const rightAnswer = keyWords.join(' ');
+    showFeedback('wrong', `❌ Answer: ${rightAnswer}`);
+  }
+
+  userAnswers.push({
+    acronym:       q.acronym,
+    userAnswer:    tileSlots.join(' '),
+    correctAnswer: q.full_name,
+    isCorrect:     correct,
+    bonus
+  });
+
+  document.getElementById('submit-tiles').disabled = true;
+  setTimeout(() => advanceQuestion(), 1600);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  TIMER
+// ═══════════════════════════════════════════════════════════════
+const CIRCUMFERENCE = 2 * Math.PI * 22;
+
+function startTimer() {
+  clearInterval(timerInterval);
+  questionStart = Date.now();
+  const circle  = document.getElementById('timer-circle');
+  const text    = document.getElementById('timer-text');
+  const hintBox = document.getElementById('hint-box');
+  circle.style.strokeDashoffset = '0';
+  circle.classList.remove('danger');
+  text.classList.remove('danger');
+  hintBox.classList.remove('visible');
+
+  timerInterval = setInterval(() => {
+    const elapsed   = (Date.now() - questionStart) / 1000;
+    const remaining = Math.max(0, TIMER_SECONDS - elapsed);
+    circle.style.strokeDashoffset = CIRCUMFERENCE * (1 - remaining / TIMER_SECONDS);
+    text.textContent = Math.ceil(remaining);
+    if (elapsed >= HINT_SECONDS) hintBox.classList.add('visible');
+    if (remaining <= 8) { circle.classList.add('danger'); text.classList.add('danger'); }
+    if (remaining <= 0) { clearInterval(timerInterval); autoTimeout(); }
+  }, 200);
+}
+
+function stopTimer() { clearInterval(timerInterval); }
+
+function autoTimeout() {
+  const q = questions[currentQ];
+  showFeedback('wrong', `⏱ Time's up! It was: ${q.full_name}`);
+  userAnswers.push({
+    acronym: q.acronym, userAnswer: '(timed out)',
+    correctAnswer: q.full_name, isCorrect: false, bonus: 0
+  });
+  if (!hardMode) document.getElementById('submit-tiles').disabled = true;
+  setTimeout(() => advanceQuestion(), 1800);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  QUIZ FLOW
+// ═══════════════════════════════════════════════════════════════
+function startQuiz() {
+  hardMode = document.getElementById('hard-mode-toggle').checked;
+  // Normal mode needs key_words; hard mode uses all entries
+  const pool = hardMode ? EU_DATA : EU_DATA.filter(e => e.key_words);
+  questions    = shuffle(pool).slice(0, NUM_QUESTIONS);
+  currentQ     = 0;
+  totalScore   = 0;
+  baseScore    = 0;
+  bonusScore   = 0;
+  correctCount = 0;
+  userAnswers  = [];
+  showScreen('quiz-screen');
+  renderQuestion();
+}
+
+function renderQuestion() {
+  const q = questions[currentQ];
+  document.getElementById('acronym-display').textContent = q.acronym;
+  document.getElementById('current-q').textContent = currentQ + 1;
+  document.getElementById('total-q').textContent   = NUM_QUESTIONS;
+  const pct = Math.round(((currentQ + 1) / NUM_QUESTIONS) * 100);
+  document.getElementById('progress-fill').style.width = pct + '%';
+  document.getElementById('feedback').textContent = '';
+  document.getElementById('feedback').className   = 'feedback';
+  document.getElementById('hint-text').textContent = q.hint || 'No hint available. You are truly on your own.';
+
+  if (hardMode) {
+    document.getElementById('tile-game').style.display  = 'none';
+    document.getElementById('answer-form').style.display = 'block';
+    document.getElementById('answer-input').value = '';
+    document.getElementById('answer-input').focus();
+  } else {
+    document.getElementById('answer-form').style.display = 'none';
+    document.getElementById('tile-game').style.display   = 'block';
+    renderTileGame(q);
+  }
+
+  updateLiveScore();
+  startTimer();
+}
+
+function updateLiveScore() {
+  document.getElementById('live-score').textContent = totalScore;
+  document.getElementById('q-tally').textContent    = `${correctCount}/${currentQ} correct`;
+}
+
+function showFeedback(type, msg) {
+  const el = document.getElementById('feedback');
+  el.textContent = msg;
+  el.className   = 'feedback ' + type;
+}
+
+function advanceQuestion() {
+  currentQ++;
+  if (currentQ >= NUM_QUESTIONS) showResults();
+  else renderQuestion();
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  HARD MODE submit
+// ═══════════════════════════════════════════════════════════════
+document.getElementById('answer-form').addEventListener('submit', e => {
+  e.preventDefault();
+  const answer = document.getElementById('answer-input').value.trim();
+  if (!answer) return;
+  stopTimer();
+  const elapsed  = (Date.now() - questionStart) / 1000;
+  const q        = questions[currentQ];
+  const quality  = matchQuality(answer, q.full_name);
+  const isCorrect = quality !== 'wrong';
+  const bonus    = isCorrect ? calcBonus(elapsed) : 0;
+  const pts      = isCorrect ? BASE_PTS + bonus : 0;
+  if (isCorrect) {
+    correctCount++; baseScore += BASE_PTS; bonusScore += bonus; totalScore += pts;
+    showFeedback('correct', `✅ Correct! +${BASE_PTS} pts` + (bonus > 0 ? ` +${bonus} speed bonus` : ''));
+  } else {
+    showFeedback('wrong', `❌ It was: ${q.full_name}`);
+  }
+  userAnswers.push({ acronym: q.acronym, userAnswer: answer, correctAnswer: q.full_name, isCorrect, bonus });
+  mpSendScoreUpdate(isCorrect);
+  setTimeout(() => advanceQuestion(), 1400);
+});
+
+// Tile submit button
+document.getElementById('submit-tiles').addEventListener('click', submitTileAnswer);
+
+// ═══════════════════════════════════════════════════════════════
+//  RESULTS
+// ═══════════════════════════════════════════════════════════════
+const VERDICTS = [
+  [135, "🏆 Eurocrat Legend. Do you work in the Berlaymont?"],
+  [100, "🎯 Solid Brussels Bubble material."],
+  [70,  "👍 Not bad — you've read a press release or two."],
+  [40,  "🤷 Mid-tier knowledge. You know the EU flag has stars."],
+  [10,  "😬 Have you considered working somewhere outside policy?"],
+  [0,   "💀 You know the EU exists. That's about it."]
+];
+
+function showResults() {
+  stopTimer();
+  mpOnFinished();
+  showScreen('results-screen');
+  document.getElementById('final-score').textContent = totalScore;
+  document.getElementById('res-correct').textContent = correctCount;
+  document.getElementById('res-base').textContent    = baseScore;
+  document.getElementById('res-bonus').textContent   = `+${bonusScore}`;
+  const verdict = VERDICTS.find(([t]) => totalScore >= t);
+  document.getElementById('verdict').textContent = verdict ? verdict[1] : VERDICTS[VERDICTS.length-1][1];
+
+  const wrong = userAnswers.filter(a => !a.isCorrect);
+  if (wrong.length > 0) {
+    document.getElementById('incorrect-section').style.display = 'block';
+    document.getElementById('incorrect-list').innerHTML = wrong.map(a => `
+      <div class="answer-item">
+        <div class="acro">${escapeHtml(a.acronym)}</div>
+        <div class="user-ans">You: ${escapeHtml(a.userAnswer)}</div>
+        <div class="correct-ans">✓ ${escapeHtml(a.correctAnswer)}</div>
+      </div>`).join('');
+  }
+
+  submitAndShowLeaderboard();
+
+  document.getElementById('share-btn').onclick = () => {
+    const url  = 'https://hackejandro.github.io/euquiz2/';
+    const text = `I scored ${totalScore}/150 on the EU Acronym Quiz (EUAQU) — How Brussels Bubble are you? 🇪🇺 ${url}`;
+    window.open(`https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(url)}&summary=${encodeURIComponent(text)}`, '_blank');
+  };
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  LEADERBOARD
+// ═══════════════════════════════════════════════════════════════
+async function submitAndShowLeaderboard() {
+  if (!APPS_SCRIPT_URL) {
+    document.getElementById('lb-loading').style.display = 'none';
+    document.getElementById('lb-error').style.display   = 'block';
+    return;
+  }
+  try {
+    await fetch(APPS_SCRIPT_URL, {
+      method: 'POST', mode: 'no-cors',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ name: playerName, score: totalScore, correct: correctCount, maxScore: 150, date: new Date().toISOString() })
+    });
+  } catch(e) { console.warn('Submit failed', e); }
+  setTimeout(fetchLeaderboard, 1500);
+}
+
+async function fetchLeaderboard() {
+  if (!APPS_SCRIPT_URL) return;
+  try {
+    const res  = await fetch(APPS_SCRIPT_URL + '?action=top', {cache: 'no-store'});
+    const data = await res.json();
+    renderLeaderboard(data);
+  } catch(e) {
+    document.getElementById('lb-loading').textContent = '⚠️ Could not load leaderboard.';
+  }
+}
+
+function renderLeaderboard(scores) {
+  document.getElementById('lb-loading').style.display = 'none';
+  const table = document.getElementById('lb-table');
+  table.style.display = '';
+  const medals = ['🥇','🥈','🥉'];
+  document.getElementById('lb-body').innerHTML = scores.map((entry, i) => {
+    const isMe = entry.name.toLowerCase() === playerName.toLowerCase() && entry.score === totalScore;
+    return `<tr${isMe ? ' class="me"' : ''}>
+      <td class="rank">${medals[i] || (i+1)}</td>
+      <td class="lb-name">${escapeHtml(entry.name)}</td>
+      <td class="lb-score">${entry.score}</td>
+    </tr>`;
+  }).join('');
+  document.getElementById('lb-note').style.display = 'block';
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  SCREEN / EVENT MANAGEMENT
+// ═══════════════════════════════════════════════════════════════
+function showScreen(id) {
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+  document.getElementById(id).classList.add('active');
+}
+
+document.getElementById('start-quiz').addEventListener('click', () => {
+  const nameInput = document.getElementById('player-name');
+  const name = nameInput.value.trim();
+  if (!name) { document.getElementById('name-error').style.display = 'block'; nameInput.focus(); return; }
+  document.getElementById('name-error').style.display = 'none';
+  playerName = name;
+  startQuiz();
+});
+
+document.getElementById('player-name').addEventListener('keydown', e => {
+  if (e.key === 'Enter') document.getElementById('start-quiz').click();
+});
+
+document.getElementById('hard-mode-toggle').addEventListener('change', function() {
+  document.getElementById('how-to-play-normal').style.display = this.checked ? 'none' : 'block';
+  document.getElementById('how-to-play-hard').style.display   = this.checked ? 'block' : 'none';
+});
+
+document.getElementById('restart-quiz').addEventListener('click', () => {
+  showScreen('welcome-screen');
+  document.getElementById('incorrect-section').style.display = 'none';
+  document.getElementById('lb-table').style.display = 'none';
+  document.getElementById('lb-loading').style.display = 'block';
+  document.getElementById('lb-loading').textContent = 'Loading leaderboard…';
+  document.getElementById('lb-error').style.display = 'none';
+  document.getElementById('lb-note').style.display = 'none';
+});
+
+// ═══════════════════════════════════════════════════════════════
+//  MULTIPLAYER  (PeerJS peer-to-peer)
+// ═══════════════════════════════════════════════════════════════
+const MP_PREFIX = 'euquiz-';
+
+let mp = {
+  active: false,
+  isHost: false,
+  peer: null,
+  conn: null,
+  roomCode: '',
+  opponentName: '',
+  opponentScore: 0,
+  opponentCorrect: 0,
+  opponentAnswers: [],   // {isCorrect} per question
+  opponentFinished: false,
+  myFinished: false
+};
+
+function mpReset() {
+  try { if (mp.conn) mp.conn.close(); } catch(e){}
+  try { if (mp.peer) mp.peer.destroy(); } catch(e){}
+  Object.assign(mp, {
+    active: false, isHost: false, peer: null, conn: null, roomCode: '',
+    opponentName: '', opponentScore: 0, opponentCorrect: 0,
+    opponentAnswers: [], opponentFinished: false, myFinished: false
+  });
+}
+
+function genRoomCode() {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+// ── Lobby state helpers ──────────────────────────────────────────
+function setLobbyState(which) {
+  ['lobby-initial','lobby-host-waiting','lobby-host-ready','lobby-guest-waiting'].forEach(id => {
+    document.getElementById(id).style.display = (id === which) ? '' : 'none';
+  });
+}
+
+function setLobbyStatus(msg, cls) {
+  const el = document.getElementById('lobby-status-initial');
+  if (!el) return;
+  el.textContent = msg;
+  el.className = 'lobby-status' + (cls ? ' ' + cls : '');
+}
+
+// ── Create room (host) ───────────────────────────────────────────
+function mpCreateRoom() {
+  const nameVal = document.getElementById('lobby-name-input').value.trim();
+  if (!nameVal) { document.getElementById('lobby-name-error').style.display='block'; return; }
+  document.getElementById('lobby-name-error').style.display='none';
+  playerName = nameVal;
+  hardMode = document.getElementById('lobby-hard-mode').checked;
+
+  const code = genRoomCode();
+  mp.roomCode = code;
+  mp.isHost = true;
+
+  setLobbyStatus('Creating room…');
+
+  mp.peer = new Peer(MP_PREFIX + code, {
+    host: '0.peerjs.com', port: 443, path: '/', secure: true,
+    debug: 0
+  });
+
+  mp.peer.on('open', () => {
+    setLobbyState('lobby-host-waiting');
+    document.getElementById('room-code-display').textContent = code;
+  });
+
+  mp.peer.on('connection', conn => {
+    if (mp.conn) { conn.close(); return; } // already have one
+    mp.conn = conn;
+    mpSetupConn(conn);
+  });
+
+  mp.peer.on('error', err => {
+    if (err.type === 'unavailable-id') {
+      mpReset();
+      setTimeout(mpCreateRoom, 200);
+    } else {
+      setLobbyState('lobby-initial');
+      setLobbyStatus('⚠️ ' + err.message, 'err');
+    }
+  });
+}
+
+// ── Join room (guest) ────────────────────────────────────────────
+function mpJoinRoom(code) {
+  const nameVal = document.getElementById('lobby-name-input').value.trim();
+  if (!nameVal) { document.getElementById('lobby-name-error').style.display='block'; return; }
+  document.getElementById('lobby-name-error').style.display='none';
+  playerName = nameVal;
+
+  code = code.replace(/\D/g,'').slice(0,4);
+  if (code.length < 4) { setLobbyStatus('Enter the 4-digit room code.', 'err'); return; }
+
+  mp.roomCode = code;
+  mp.isHost = false;
+
+  setLobbyStatus('Connecting…');
+
+  mp.peer = new Peer({ host: '0.peerjs.com', port: 443, path: '/', secure: true, debug: 0 });
+
+  mp.peer.on('open', () => {
+    const conn = mp.peer.connect(MP_PREFIX + code, { reliable: true, serialization: 'json' });
+    mp.conn = conn;
+    mpSetupConn(conn);
+  });
+
+  mp.peer.on('error', err => {
+    const msg = err.type === 'peer-unavailable' ? 'Room not found. Double-check the code.' : err.message;
+    setLobbyStatus('⚠️ ' + msg, 'err');
+    setLobbyState('lobby-initial');
+    mpReset();
+  });
+}
+
+// ── Connection setup ─────────────────────────────────────────────
+function mpSetupConn(conn) {
+  conn.on('open', () => {
+    // Both sides announce name immediately
+    mpSend({ type: 'hello', name: playerName });
+  });
+
+  conn.on('data', mpHandleMessage);
+
+  conn.on('close', () => {
+    if (mp.active) {
+      showFeedback('wrong', '⚠️ Opponent disconnected');
+    }
+  });
+
+  conn.on('error', err => {
+    setLobbyStatus('⚠️ Connection error: ' + err.message, 'err');
+  });
+}
+
+function mpSend(data) {
+  if (mp.conn && mp.conn.open) mp.conn.send(data);
+}
+
+// ── Message handler ──────────────────────────────────────────────
+function mpHandleMessage(data) {
+  switch (data.type) {
+
+    case 'hello':
+      mp.opponentName = data.name;
+      if (mp.isHost) {
+        // Show opponent-connected state
+        document.getElementById('opp-joined-name').textContent = data.name;
+        setLobbyState('lobby-host-ready');
+      } else {
+        // Show "waiting for host to start"
+        document.getElementById('lobby-host-name-display').textContent = data.name;
+        setLobbyState('lobby-guest-waiting');
+      }
+      break;
+
+    case 'questions':
+      // Guest receives question set and mode from host
+      questions = data.questions;
+      hardMode   = data.hardMode;
+      break;
+
+    case 'start':
+      // Host fires the gun — guest starts quiz
+      mp.active = true;
+      mpBeginQuiz();
+      break;
+
+    case 'score_update':
+      mp.opponentScore   = data.score;
+      mp.opponentCorrect = data.correct;
+      mp.opponentAnswers.push({ isCorrect: data.lastCorrect });
+      mpUpdateTicker(data.lastCorrect);
+      break;
+
+    case 'finished':
+      mp.opponentScore    = data.score;
+      mp.opponentCorrect  = data.correct;
+      mp.opponentFinished = true;
+      mpCheckDuelDone();
+      break;
+  }
+}
+
+// ── Host starts the duel ─────────────────────────────────────────
+function mpHostStart() {
+  // Generate questions and send to guest
+  const pool = hardMode ? EU_DATA : EU_DATA.filter(e => e.key_words);
+  questions  = shuffle(pool).slice(0, NUM_QUESTIONS);
+  mpSend({ type: 'questions', questions, hardMode });
+  mpSend({ type: 'start' });
+
+  mp.active = true;
+  mpBeginQuiz();
+}
+
+// ── Both players start quiz ──────────────────────────────────────
+function mpBeginQuiz() {
+  currentQ     = 0;
+  totalScore   = 0;
+  baseScore    = 0;
+  bonusScore   = 0;
+  correctCount = 0;
+  userAnswers  = [];
+  mp.opponentScore   = 0;
+  mp.opponentCorrect = 0;
+  mp.opponentAnswers = [];
+  mp.opponentFinished = false;
+  mp.myFinished       = false;
+
+  // Show opponent ticker
+  const ticker = document.getElementById('opponent-ticker');
+  ticker.classList.add('show');
+  document.getElementById('opp-ticker-name').textContent  = mp.opponentName;
+  document.getElementById('opp-ticker-last').textContent  = '';
+  document.getElementById('opp-ticker-last').className    = 'opp-answered';
+  mpUpdateTicker(null);
+
+  showScreen('quiz-screen');
+  renderQuestion();
+}
+
+// ── Update opponent ticker ───────────────────────────────────────
+function mpUpdateTicker(lastCorrect) {
+  document.getElementById('opp-ticker-score').textContent   = mp.opponentScore + ' pts';
+  document.getElementById('opp-ticker-correct').textContent = mp.opponentCorrect + '/' + NUM_QUESTIONS;
+  if (lastCorrect !== null && lastCorrect !== undefined) {
+    const badge = document.getElementById('opp-ticker-last');
+    badge.textContent = lastCorrect ? '✓' : '✗';
+    badge.className   = 'opp-answered ' + (lastCorrect ? 'correct' : 'wrong');
+  }
+}
+
+// ── Send score update after each answer ──────────────────────────
+function mpSendScoreUpdate(isCorrect) {
+  if (!mp.active) return;
+  mpSend({ type: 'score_update', score: totalScore, correct: correctCount, lastCorrect: isCorrect });
+}
+
+// ── Called from showResults() ────────────────────────────────────
+function mpOnFinished() {
+  if (!mp.active) return;
+  mpSend({ type: 'finished', score: totalScore, correct: correctCount });
+  mp.myFinished = true;
+
+  // Show duel box on results screen
+  document.getElementById('duel-box').classList.add('show');
+  document.getElementById('duel-my-label').textContent  = playerName;
+  document.getElementById('duel-opp-label').textContent = mp.opponentName;
+  document.getElementById('duel-my-score').textContent  = totalScore;
+
+  if (mp.opponentFinished) {
+    mpRenderDuelResult();
+  } else {
+    // Show opponent score as "—" and spinner
+    document.getElementById('duel-opp-score').textContent  = '…';
+    document.getElementById('duel-waiting-msg').style.display = 'block';
+    // Set my column styling
+    document.getElementById('duel-my-col').className = 'duel-player-col draw';
+  }
+}
+
+function mpCheckDuelDone() {
+  if (mp.myFinished && mp.opponentFinished) {
+    mpRenderDuelResult();
+  }
+}
+
+function mpRenderDuelResult() {
+  document.getElementById('duel-waiting-msg').style.display = 'none';
+  document.getElementById('duel-opp-score').textContent = mp.opponentScore;
+
+  const myPts  = totalScore;
+  const oppPts = mp.opponentScore;
+
+  let myClass, oppClass, verdict;
+  if (myPts > oppPts) {
+    myClass  = 'winner'; oppClass = 'loser';
+    verdict  = '🏆 You win! ' + mp.opponentName + ' is crushed.';
+  } else if (myPts < oppPts) {
+    myClass  = 'loser';  oppClass = 'winner';
+    verdict  = '😤 ' + mp.opponentName + ' wins. Rematch?';
+  } else {
+    myClass  = 'draw';   oppClass = 'draw';
+    verdict  = "🤝 It's a tie. Equal Brussels Bubble energy.";
+  }
+  document.getElementById('duel-my-col').className  = 'duel-player-col ' + myClass;
+  document.getElementById('duel-opp-col').className = 'duel-player-col ' + oppClass;
+  document.getElementById('duel-verdict-text').textContent = verdict;
+}
+
+// ─────────────────────────────────────────────────────────────────
+//  LOBBY EVENTS
+// ─────────────────────────────────────────────────────────────────
+document.getElementById('challenge-btn').addEventListener('click', () => {
+  // Pre-fill lobby name from welcome name if set
+  const solo = document.getElementById('player-name').value.trim();
+  if (solo) document.getElementById('lobby-name-input').value = solo;
+  showScreen('lobby-screen');
+});
+
+document.getElementById('lobby-create-btn').addEventListener('click', mpCreateRoom);
+
+document.getElementById('lobby-join-btn').addEventListener('click', () => {
+  const code = document.getElementById('lobby-code-input').value.trim();
+  mpJoinRoom(code);
+});
+
+document.getElementById('lobby-code-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter') document.getElementById('lobby-join-btn').click();
+});
+
+document.getElementById('lobby-start-btn').addEventListener('click', mpHostStart);
+
+document.getElementById('lobby-back-btn').addEventListener('click', () => {
+  mpReset();
+  setLobbyState('lobby-initial');
+  document.getElementById('opponent-ticker').classList.remove('show');
+  showScreen('welcome-screen');
+});
+
+document.getElementById('room-code-display').addEventListener('click', () => {
+  const code = document.getElementById('room-code-display').textContent;
+  navigator.clipboard.writeText(code).then(() => {
+    const el = document.getElementById('copy-confirmation');
+    el.textContent = '✓ Copied!';
+    setTimeout(() => { el.textContent = ''; }, 2000);
+  });
+});
+
+// Reset multiplayer state when restarting
+const _origRestartClick = document.getElementById('restart-quiz').onclick;
+document.getElementById('restart-quiz').addEventListener('click', () => {
+  if (mp.active) {
+    mpReset();
+    document.getElementById('duel-box').classList.remove('show');
+    document.getElementById('opponent-ticker').classList.remove('show');
+    document.getElementById('duel-waiting-msg').style.display = 'none';
+  }
+});
+
+</script>
+</body>
+</html>
